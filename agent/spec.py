@@ -141,4 +141,6 @@ def validate_spec(spec: RequestSpec, known_columns: set[str] | None = None) -> l
                 problems.append(SpecProblem(where=where, problem="empty column list"))
     if not spec.grain:
         problems.append(SpecProblem(where="grain", problem="grain must list at least one column"))
+    if not spec.source_tables:
+        problems.append(SpecProblem(where="source_tables", problem="name at least one fully qualified source table"))
     return problems

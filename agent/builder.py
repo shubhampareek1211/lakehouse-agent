@@ -29,8 +29,9 @@ DATA_FACTS = (f"Catalog {C}. Prefer {C}.silver.trips (cleaned NYC yellow-taxi tr
 SPEC_INSTRUCTION = f"""You turn an analyst's request into a RequestSpec: typed, checkable constraints.
 {DATA_FACTS}
 First use search_tables and describe_table so every column you name really exists. Then return ONLY the JSON object.
-- output_name: short snake_case name. grain: the OUTPUT columns that identify one row. required_columns: every
-  output column the request asks for (snake_case).
+- output_name: short snake_case name. source_tables: the fully qualified tables the data comes from (required,
+  e.g. ["databrickslearning.silver.trips"]). grain: the OUTPUT columns that identify one row. required_columns:
+  every output column the request asks for (snake_case).
 - constraints (one per explicit requirement; never invent requirements):
   rows_excluded {{predicate}}  rows that must not count, as SQL over SOURCE columns, e.g. "fare_amount <= 0"
   rows_kept {{predicate}}      rows that must still count
