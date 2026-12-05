@@ -72,6 +72,10 @@ class RequestSpec(BaseModel):
     grain: list[str] = Field(description="Columns that identify one output row, e.g. ['pickup_date', 'airport']")
     required_columns: list[str]
     constraints: list[Constraint] = Field(default_factory=list)
+    definitions: dict[str, str] = Field(default_factory=dict,
+                                        description="How each derived output column is computed, e.g. "
+                                                    "{'avg_tip_pct': 'mean over trips of tip_amount / fare_amount * 100'}"
+                                                    ". Confirmed by the human, so builder and critic must follow it.")
     unverifiable: list[str] = Field(default_factory=list,
                                     description="Parts of the request the constraint types cannot express")
     verbatim_request: str = Field(description="The analyst's request, exactly as typed. Never edited.")

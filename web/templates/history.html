@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}History &middot; Lakehouse Agent{% endblock %}
+{% block content %}
+<h1>History</h1>
+<table class="runs"><thead><tr><th>When (UTC)</th><th>Mode</th><th>Status</th><th>Request</th><th>Rounds</th>
+  <th>Tokens</th><th>Cost</th><th>Time</th><th>Trace</th></tr></thead><tbody id="runs"></tbody></table>
+{% endblock %}
+{% block scripts %}<script>initHistory();</script>{% endblock %}

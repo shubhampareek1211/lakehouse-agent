@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Build &middot; Lakehouse Agent{% endblock %}
+{% block content %}
+<h1>Build a dataset</h1>
+<div class="panel">
+  <label for="req">What table do you need?</label>
+  <textarea id="req" rows="4">{{ samples.build }}</textarea>
+  <div class="row">
+    <input id="passcode" type="password" placeholder="Passcode for live runs">
+    <button id="specBtn">1 &middot; Extract spec</button>
+  </div>
+</div>
+<div id="specPanel" class="panel hidden">
+  <h2>Confirm the spec</h2>
+  <p class="muted">Each constraint becomes a deterministic check. Edit the JSON if something is wrong.</p>
+  <div id="problems"></div>
+  <textarea id="specJson" rows="18" class="mono"></textarea>
+  <div class="row">
+    <label><input id="critic" type="checkbox" checked> use critic</label>
+    <button id="buildBtn">2 &middot; Confirm and build</button>
+  </div>
+</div>
+<div id="runPanel" class="panel hidden">
+  <h2>Run <a id="runLink"></a></h2>
+  <div id="timeline" class="timeline"></div>
+</div>
+{% endblock %}
+{% block scripts %}<script>initBuild();</script>{% endblock %}

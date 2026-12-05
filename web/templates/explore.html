@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Explore &middot; Lakehouse Agent{% endblock %}
+{% block content %}
+<h1>Ask about the data</h1>
+<div class="panel">
+  <textarea id="q" rows="3">{{ samples.explore }}</textarea>
+  <div class="row">
+    <input id="passcode" type="password" placeholder="Passcode for live runs">
+    <button id="askBtn">Ask</button>
+  </div>
+</div>
+<div id="runPanel" class="panel hidden"><div id="timeline" class="timeline"></div></div>
+{% endblock %}
+{% block scripts %}<script>initExplore();</script>{% endblock %}

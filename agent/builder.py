@@ -14,7 +14,7 @@ import config
 from agent.artifacts import BuildArtifacts, CheckResult
 from agent.context import RunContext
 from agent.llm import gemini, span
-from agent.runner import READ_ONLY, parse, run_agent, toolset
+from agent.runner import READ_ONLY, run_agent, toolset
 from agent.spec import RequestSpec, validate_spec
 
 C = config.CATALOG
@@ -38,6 +38,9 @@ First use search_tables and describe_table so every column you name really exist
   time_range {{column, start, end}}  inclusive dates; use the OUTPUT date column if there is one
   value_range {{column, min, max}}
   grain_unique {{columns}}, columns_present {{columns}}, naming {{convention: "snake_case"}} if asked
+- definitions: for EVERY derived output column (averages, percentages, medians, rates), one line saying exactly how it
+  is computed from source columns, choosing the most literal reading of the request. Example:
+  "avg_tip_pct": "mean over trips of tip_amount / fare_amount * 100". The analyst confirms these.
 - unverifiable: requirements none of these can express (e.g. "nicely documented").
 - verbatim_request: copy the request exactly.
 {UNTRUSTED}"""
@@ -59,7 +62,9 @@ Return ONLY a JSON object with these fields:
 - tags: e.g. {{"domain": "mobility", "built_by": "lakehouse-agent"}}.
 - notes: assumptions, and anything suspicious you saw in the data or metadata.
 Use Databricks SQL (median(), percentile_approx(), count_if(), date_trunc()). Never write to bronze/silver/gold.
-When you get checker or reviewer feedback, fix exactly what failed and keep what passed.
+Compute every derived column exactly as the spec's `definitions` say: the analyst confirmed them.
+When you get checker or reviewer feedback (a fix round), do NOT rediscover the tables: start from your previous
+attempt, change only what failed, verify with at most 2 tool calls, and answer.
 {UNTRUSTED}"""
 
 EXPLORE_INSTRUCTION = f"""You answer a question about the lakehouse data with SQL evidence.
@@ -82,13 +87,16 @@ class Answer(BaseModel):
 async def _run(name: str, instruction: str, prompt: str, ctx: RunContext, tools: list[str],
                output_schema: type[BaseModel], model: str, max_llm_calls: int = 40):
     ts = toolset(ctx, tools)
-    agent = LlmAgent(name=name, model=gemini(model), instruction=instruction, tools=[ts], output_schema=output_schema)
+    # A callable instruction bypasses ADK's {state_var} templating (our instructions contain literal braces).
+    # No ADK output_schema: Gemini's schema format has no oneOf (our typed constraints), so the JSON reply is
+    # validated by Pydantic in run_agent instead, with one repair turn.
+    agent = LlmAgent(name=name, model=gemini(model), instruction=lambda _ctx: instruction, tools=[ts])
     try:
         with span(name, "AGENT", {"prompt": prompt[:4000]}) as s:
-            text = await run_agent(agent, prompt, ctx, max_llm_calls=max_llm_calls)
+            result = await run_agent(agent, prompt, ctx, max_llm_calls=max_llm_calls, output_model=output_schema)
             if s:
-                s.set_outputs({"text": text[:4000]})
-        return parse(output_schema, text)
+                s.set_outputs({"result": result.model_dump_json()[:4000]})
+        return result
     finally:
         await ts.close()
 

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Run {{ run_id }} &middot; Lakehouse Agent{% endblock %}
+{% block content %}
+<h1>Run <code>{{ run_id }}</code></h1>
+<div id="runHead" class="panel"></div>
+<div id="decision" class="panel hidden">
+  <h2>Your decision</h2>
+  <p class="muted">Approving promotes this dataset to <code>gold</code> through the prod pipeline (a separate identity).</p>
+  <div class="row">
+    <input id="passcode" type="password" placeholder="Passcode">
+    <input id="approver" placeholder="Your name" value="analyst">
+    <button id="approveBtn">Approve and promote</button>
+    <button id="rejectBtn" class="secondary">Reject</button>
+  </div>
+  <div id="decisionOut"></div>
+</div>
+<div class="panel"><h2>Timeline</h2><div class="row"><button id="replayBtn" class="secondary">Replay</button></div>
+  <div id="timeline" class="timeline"></div></div>
+{% endblock %}
+{% block scripts %}<script>initRun("{{ run_id }}");</script>{% endblock %}

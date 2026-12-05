@@ -44,8 +44,10 @@ def _short(x, limit: int = 300) -> str:
 
 
 async def run_agent(agent: LlmAgent, prompt: str, ctx: RunContext, max_llm_calls: int = 40,
-                    timeout_s: float = 600) -> str:
-    """Run `agent` once on `prompt`; stream tool calls into the run timeline; return the final text."""
+                    timeout_s: float = 600, output_model: type[BaseModel] | None = None):
+    """Run `agent` once on `prompt`; stream tool calls into the run timeline; return the final text, or, with
+    `output_model`, the validated model. An invalid reply gets ONE repair turn in the same session (so the agent
+    keeps its tool results) with the validation error; a second failure raises."""
     svc = InMemorySessionService()
     runner = Runner(agent=agent, app_name="lakehouse", session_service=svc)
     session = await svc.create_session(app_name="lakehouse", user_id="agent")
@@ -53,10 +55,10 @@ async def run_agent(agent: LlmAgent, prompt: str, ctx: RunContext, max_llm_calls
     final = ""
     t_call = time.monotonic()
 
-    async def loop():
+    async def loop(message: types.Content, calls: int):
         nonlocal final, t_call
-        async for ev in runner.run_async(user_id="agent", session_id=session.id, new_message=msg,
-                                         run_config=RunConfig(max_llm_calls=max_llm_calls)):
+        async for ev in runner.run_async(user_id="agent", session_id=session.id, new_message=message,
+                                         run_config=RunConfig(max_llm_calls=calls)):
             um = getattr(ev, "usage_metadata", None)
             if um and (um.prompt_token_count or um.candidates_token_count):
                 ctx.usage.add(str(agent.model.model if hasattr(agent.model, "model") else agent.model),
@@ -73,8 +75,18 @@ async def run_agent(agent: LlmAgent, prompt: str, ctx: RunContext, max_llm_calls
             if ev.is_final_response() and ev.content and ev.content.parts:
                 final = "".join(p.text or "" for p in ev.content.parts if not getattr(p, "thought", False))
 
-    await asyncio.wait_for(loop(), timeout=timeout_s)
-    return final
+    await asyncio.wait_for(loop(msg, max_llm_calls), timeout=timeout_s)
+    if output_model is None:
+        return final
+    try:
+        return parse(output_model, final)
+    except Exception as e:
+        await ctx.event("repair", {"agent": agent.name, "error": str(e)[:500]})
+        fix = types.Content(role="user", parts=[types.Part(text=(
+            f"Your reply was not a valid JSON object for the required format: {str(e)[:800]}\n"
+            f"Reply again with ONLY the corrected JSON object. Do not call tools."))])
+        await asyncio.wait_for(loop(fix, 3), timeout=180)
+        return parse(output_model, final)
 
 
 def parse(model: type[BaseModel], text: str) -> BaseModel:

@@ -39,6 +39,11 @@ those. Judge only what code cannot:
 2. Correctness traps: double counting from joins, averages of ratios vs ratios of sums when it matters, wrong
    date boundaries, silent filtering.
 3. Naming and documentation: clear column names; comments a new analyst could trust.
+Ground rules:
+- The spec's `definitions` were CONFIRMED BY THE ANALYST. If the SQL follows them, the definition is correct by
+  decision: never raise an issue asking for a different definition (mention alternatives as "low" at most).
+- Facts in CHECK RESULTS are verified by code (e.g. nulls kept, rows excluded, grain unique): never contradict them.
+- Stay consistent with your earlier reviews of this run (below): do not reverse a fix you asked for.
 Severity: "high" = the analyst would get a wrong or misleading table (must be fixed); "medium" = worth fixing but
 usable; "low" = polish. Use "revise" only if there is at least one high issue. Be concrete and brief.
 
@@ -54,6 +59,9 @@ usable; "low" = polish. Use "revise" only if there is at least one high issue. B
 <check_results>
 {checks}
 </check_results>
+<your_earlier_reviews_of_this_run>
+{earlier}
+</your_earlier_reviews_of_this_run>
 
 Reply with JSON only:
 {{"verdict": "approve" | "revise", "summary": "<one sentence>",
@@ -67,7 +75,9 @@ async def review(ctx: RunContext, spec: RequestSpec, art: BuildArtifacts, checks
         artifacts=json.dumps({"full_query": art.full_query(), "expectations": [e.model_dump() for e in art.expectations],
                               "table_comment": art.table_comment, "column_comments": art.column_comments,
                               "notes": art.notes}, indent=1),
-        checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:200]})" for c in checks))
+        checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:200]})" for c in checks),
+        earlier=json.dumps([{"round": r, "verdict": v.get("verdict"), "issues": v.get("issues")}
+                            for r, v in sorted(ctx.verdicts.items())], indent=1) or "none")
     await ctx.event("stage", {"stage": "critic", "text": "Critic reviewing (DeepSeek)"})
     last_error = ""
     for _ in range(2):  # one retry on an unparseable reply

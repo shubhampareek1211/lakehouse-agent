@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>A governed, documented, tested table in minutes.</h1>
+  <p class="lede">Ask for a dataset in plain English. An AI data engineer finds the source tables, writes the SQL,
+    proves it by running it, adds it to a Lakeflow pipeline in a sandbox, documents it, and asks <em>you</em> to
+    approve promotion to prod. Every step is executed and checked by code, and an independent reviewer model reads
+    the result before you do.</p>
+</section>
+<section class="cards">
+  <a class="card" href="/build"><h2>Build</h2><p>Analyst self-serve: describe the table you need. You confirm a typed
+    spec, watch the builder, the checker and the critic work, then approve or reject.</p></a>
+  <a class="card" href="/explore"><h2>Explore</h2><p>Ask a question about the data. The answer comes with the SQL
+    that reproduces every number.</p></a>
+  <a class="card" href="/ops"><h2>Ops</h2><p>On call: inject a fault into the dev pipeline and watch the agent find
+    the root cause and test a fix in the sandbox.</p></a>
+  <a class="card" href="/history"><h2>History</h2><p>Every run with its rounds, checks, cost and trace. Replay any run
+    without a passcode.</p></a>
+</section>
+<section class="how">
+  <h2>Who it's for</h2>
+  <p><strong>Analysts</strong> who need a new governed table without waiting days for the data team, and
+    <strong>on-call data engineers</strong> who need pipeline failures triaged fast.</p>
+  <h2>How it works</h2>
+  <ol>
+    <li><strong>Spec.</strong> Your request is turned into typed, checkable constraints (filters, grain, nulls kept,
+      date range). You confirm or edit them.</li>
+    <li><strong>Builder</strong> (Gemini) discovers tables through the project's own MCP server and writes the SQL.</li>
+    <li><strong>Checker</strong> (plain code, no LLM) runs it on the warehouse and verifies every constraint.
+      Failures go back to the builder verbatim, up to 3 rounds.</li>
+    <li><strong>Critic</strong> (DeepSeek, a different model family) reviews intent, definitions and docs.</li>
+    <li><strong>Dev pipeline</strong> validates and builds it in the sandbox, then <strong>you</strong> approve.
+      Only then does a separate identity promote it to <code>gold</code>.</li>
+  </ol>
+  <p class="muted">Live runs cost cloud credits, so they need a passcode. Recorded runs replay for free.</p>
+</section>
+{% endblock %}
