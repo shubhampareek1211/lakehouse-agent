@@ -83,6 +83,23 @@ def ensure_pipeline(w, kind: str, spec: dict) -> str:
     return pid
 
 
+def set_permissions(w, ids: dict[str, str]) -> None:
+    """agent-sp: CAN_RUN on dev, CAN_VIEW on prod, read the prod folder. promoter-sp: CAN_MANAGE on prod."""
+    import os
+    from databricks.sdk.service.workspace import WorkspaceObjectAccessControlRequest, WorkspaceObjectPermissionLevel
+    agent, promoter = os.environ["DATABRICKS_CLIENT_ID"], os.environ["PROMOTER_CLIENT_ID"]
+    acl = {"dev": [(agent, p.PipelinePermissionLevel.CAN_RUN)],
+           "prod": [(agent, p.PipelinePermissionLevel.CAN_VIEW), (promoter, p.PipelinePermissionLevel.CAN_MANAGE)]}
+    for kind, pid in ids.items():
+        w.pipelines.update_permissions(pid, access_control_list=[
+            p.PipelineAccessControlRequest(service_principal_name=sp, permission_level=lvl) for sp, lvl in acl[kind]])
+        print(f"  permissions set on {kind} pipeline")
+    oid = w.workspace.get_status(config.PROD_ROOT).object_id
+    w.workspace.update_permissions("directories", str(oid), access_control_list=[WorkspaceObjectAccessControlRequest(
+        service_principal_name=agent, permission_level=WorkspaceObjectPermissionLevel.CAN_READ)])
+    print("  agent-sp can read the prod folder")
+
+
 def run_once(w, kind: str, pid: str) -> bool:
     update_id = w.pipelines.start_update(pipeline_id=pid).update_id
     print(f"  {kind}: update {update_id} started")
@@ -127,6 +144,7 @@ if __name__ == "__main__":
         remove_stale(w, spec)
         upload(w, spec)
         ids[kind] = ensure_pipeline(w, kind, spec)
+    set_permissions(w, ids)
     if args.run:
         for kind, pid in ids.items():
             if run_once(w, kind, pid):

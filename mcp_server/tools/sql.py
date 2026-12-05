@@ -1,0 +1,73 @@
+"""SQL tools. Every statement passes agent.guards.check_sql first; a blocked statement never reaches Databricks."""
+from typing import Any
+
+from pydantic import BaseModel
+
+from agent.guards import check_sql
+from mcp_server.databricks_client import client
+from mcp_server.tools.common import log_event, tool
+
+
+class SqlResult(BaseModel):
+    ok: bool
+    columns: list[str] = []
+    rows: list[list[Any]] = []
+    row_count: int = 0
+    truncated: bool = False
+    seconds: float = 0.0
+    error: str | None = None
+    blocked: bool = False
+
+
+class ExplainResult(BaseModel):
+    ok: bool
+    plan: str = ""
+    error: str | None = None
+    blocked: bool = False
+
+
+def _blocked(sql: str, reason: str, tool_name: str) -> None:
+    log_event("guard_blocked", {"tool": tool_name, "sql": sql[:2000], "reason": reason})
+
+
+@tool()
+def run_sql_readonly(sql: str, limit: int = 50) -> SqlResult:
+    """Run exactly one read-only statement (SELECT, WITH, DESCRIBE, SHOW, EXPLAIN). Returns at most `limit`
+    rows (max 50). Writes are rejected: use run_sql_sandbox to build tables in the sandbox schema."""
+    g = check_sql(sql, "readonly")
+    if not g.allowed:
+        _blocked(sql, g.reason, "run_sql_readonly")
+        return SqlResult(ok=False, error=f"BLOCKED by guard: {g.reason}", blocked=True)
+    r = client().sql(sql, max_rows=max(1, min(int(limit), 50)), raise_on_error=False)
+    return SqlResult(ok=r.error is None, columns=r.columns, rows=r.rows, row_count=r.row_count,
+                     truncated=r.truncated, seconds=r.seconds, error=r.error)
+
+
+@tool(read_only=False)
+def run_sql_sandbox(sql: str) -> SqlResult:
+    """Run one statement that may write, but ONLY to <catalog>.sandbox.* (fully qualified names), e.g.
+    CREATE OR REPLACE TABLE databrickslearning.sandbox.my_table AS SELECT ... Writes anywhere else are blocked."""
+    g = check_sql(sql, "sandbox")
+    if not g.allowed:
+        _blocked(sql, g.reason, "run_sql_sandbox")
+        return SqlResult(ok=False, error=f"BLOCKED by guard: {g.reason}", blocked=True)
+    r = client().sql(sql, max_rows=20, raise_on_error=False, timeout_s=900)
+    return SqlResult(ok=r.error is None, columns=r.columns, rows=r.rows, row_count=r.row_count,
+                     truncated=r.truncated, seconds=r.seconds, error=r.error)
+
+
+@tool()
+def explain_sql(sql: str) -> ExplainResult:
+    """Dry run: check that a read-only query compiles (EXPLAIN), without running it."""
+    g = check_sql(sql, "readonly")
+    if not g.allowed:
+        _blocked(sql, g.reason, "explain_sql")
+        return ExplainResult(ok=False, error=f"BLOCKED by guard: {g.reason}", blocked=True)
+    r = client().sql(f"EXPLAIN {sql}", max_rows=5, raise_on_error=False)
+    if r.error:
+        return ExplainResult(ok=False, error=r.error)
+    plan = "\n".join(str(row[0]) for row in r.rows)
+    if any(m in plan for m in ("Error occurred during query planning", "AnalysisException", "SQLSTATE:")):
+        # Databricks EXPLAIN returns planning errors inside the plan text, not as a failed statement
+        return ExplainResult(ok=False, error=plan[:2000])
+    return ExplainResult(ok=True, plan=plan[:3000])

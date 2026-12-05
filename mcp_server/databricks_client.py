@@ -128,12 +128,17 @@ class DatabricksClient:
         return u.state.value
 
     def events(self, pipeline_id: str, max_events: int = 200) -> list[dict]:
-        out = []
-        for e in self.w.pipelines.list_pipeline_events(pipeline_id=pipeline_id, max_results=min(max_events, 250)):
-            out.append(e.as_dict())
-            if len(out) >= max_events:
+        """Newest first. Uses the REST endpoint directly: the SDK's PipelineEvent model drops the free-form
+        `details` field, which is where flow metrics and expectation results live."""
+        out: list[dict] = []
+        query: dict[str, Any] = {"max_results": min(max_events, 250)}
+        while len(out) < max_events:
+            page = self.w.api_client.do("GET", f"/api/2.0/pipelines/{pipeline_id}/events", query=query)
+            out += page.get("events", [])
+            if not page.get("next_page_token"):
                 break
-        return out
+            query = {"page_token": page["next_page_token"], "max_results": min(max_events - len(out), 250)}
+        return out[:max_events]
 
 
 _clients: dict[str, DatabricksClient] = {}
