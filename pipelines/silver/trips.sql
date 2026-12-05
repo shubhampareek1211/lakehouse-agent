@@ -9,10 +9,10 @@ CREATE OR REFRESH MATERIALIZED VIEW ${silver}.trips (
 COMMENT 'Cleaned NYC yellow taxi trips, one row per trip. Rows with negative fares or a pickup at/after dropoff are dropped; out-of-range dates and unknown zones are kept and counted by expectations.'
 AS SELECT
   CAST(t.VendorID AS INT)                 AS vendor_id,
-  t.tpep_pickup_datetime                  AS pickup_ts,
-  t.tpep_dropoff_datetime                 AS dropoff_ts,
+  CAST(t.tpep_pickup_datetime AS TIMESTAMP)  AS pickup_ts,   -- source is TIMESTAMP_NTZ (wall clock, NYC)
+  CAST(t.tpep_dropoff_datetime AS TIMESTAMP) AS dropoff_ts,
   CAST(t.tpep_pickup_datetime AS DATE)    AS pickup_date,
-  ROUND((unix_timestamp(t.tpep_dropoff_datetime) - unix_timestamp(t.tpep_pickup_datetime)) / 60.0, 2) AS trip_minutes,
+  ROUND((unix_timestamp(CAST(t.tpep_dropoff_datetime AS TIMESTAMP)) - unix_timestamp(CAST(t.tpep_pickup_datetime AS TIMESTAMP))) / 60.0, 2) AS trip_minutes,
   CAST(t.passenger_count AS INT)          AS passenger_count,
   CAST(t.trip_distance AS DOUBLE)         AS trip_distance,
   CAST(t.RatecodeID AS INT)               AS ratecode_id,
