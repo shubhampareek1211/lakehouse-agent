@@ -1,0 +1,9 @@
+# USD per 1M tokens, by model name as configured in .env. FILL THESE FROM THE VERTEX AI PRICING PAGE
+# (https://cloud.google.com/vertex-ai/generative-ai/pricing) -- never from memory. Left null, the app still
+# records tokens and shows cost as "n/a".
+gemini-3.5-flash:
+  input: null
+  output: null
+vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas:
+  input: null
+  output: null

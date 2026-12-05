@@ -91,7 +91,7 @@ def tool(read_only: bool = True) -> Callable:
                 hit = client().sql(f"SELECT payload FROM {config.AGENT_OPS}.tool_cache WHERE cache_key = :k "
                                    f"ORDER BY ts DESC LIMIT 1", {"k": key}, max_rows=1)
                 if hit.rows:
-                    log_event("tool_call", {"tool": fn.__name__, "args": kwargs, "cached": True})
+                    log_event("mcp_call", {"tool": fn.__name__, "args": kwargs, "cached": True})
                     return wrapper.result_model.model_validate_json(hit.rows[0][0])
             try:
                 result = _fit(fn(*args, **kwargs))
@@ -101,7 +101,7 @@ def tool(read_only: bool = True) -> Callable:
             if key and not isinstance(result, ToolError):
                 client().ops_insert("tool_cache", [{"cache_key": key, "tool": fn.__name__,
                                                    "payload": result.model_dump_json()}])
-            log_event("tool_call", {"tool": fn.__name__, "args": kwargs, "seconds": round(time.monotonic() - t0, 2),
+            log_event("mcp_call", {"tool": fn.__name__, "args": kwargs, "seconds": round(time.monotonic() - t0, 2),
                                     "ok": not isinstance(result, ToolError) and getattr(result, "ok", True),
                                     "summary": result.model_dump_json()[:300]})
             return result

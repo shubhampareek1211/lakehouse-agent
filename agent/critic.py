@@ -1,0 +1,82 @@
+"""Critic (brief §6): DeepSeek on Vertex, a different model family from the Gemini builder.
+
+Sees ONLY the verbatim request, the confirmed spec, the final artifacts and the checker results; never the
+builder's reasoning. Judges what code cannot: intent match, sensible definitions, naming, documentation.
+Only `high` issues send work back to the builder.
+"""
+import json
+from typing import Literal
+
+from pydantic import BaseModel
+
+from agent.artifacts import BuildArtifacts, CheckResult
+from agent.context import RunContext
+from agent.llm import deepseek_json
+from agent.spec import RequestSpec
+
+
+class Issue(BaseModel):
+    severity: Literal["high", "medium", "low"]
+    location: str
+    issue: str
+    suggested_fix: str = ""
+
+
+class CriticVerdict(BaseModel):
+    verdict: Literal["approve", "revise"]
+    issues: list[Issue] = []
+    summary: str = ""
+
+    def high(self) -> list[Issue]:
+        return [i for i in self.issues if i.severity == "high"]
+
+
+PROMPT = """You are the reviewer of a new dataset built for a business analyst on a Databricks lakehouse.
+Automated checks have ALREADY verified everything listed under CHECK RESULTS (they all passed); do not re-check
+those. Judge only what code cannot:
+1. Intent: does the SQL compute what the analyst asked, with the right definitions (e.g. what "tip percentage"
+   means, which rows count, the right grain)? Any requirement in the request that the spec missed?
+2. Correctness traps: double counting from joins, averages of ratios vs ratios of sums when it matters, wrong
+   date boundaries, silent filtering.
+3. Naming and documentation: clear column names; comments a new analyst could trust.
+Severity: "high" = the analyst would get a wrong or misleading table (must be fixed); "medium" = worth fixing but
+usable; "low" = polish. Use "revise" only if there is at least one high issue. Be concrete and brief.
+
+<analyst_request>
+{request}
+</analyst_request>
+<spec>
+{spec}
+</spec>
+<artifacts>
+{artifacts}
+</artifacts>
+<check_results>
+{checks}
+</check_results>
+
+Reply with JSON only:
+{{"verdict": "approve" | "revise", "summary": "<one sentence>",
+  "issues": [{{"severity": "high" | "medium" | "low", "location": "<column / clause>", "issue": "<what is wrong>",
+              "suggested_fix": "<how to fix it>"}}]}}"""
+
+
+async def review(ctx: RunContext, spec: RequestSpec, art: BuildArtifacts, checks: list[CheckResult]) -> CriticVerdict:
+    prompt = PROMPT.format(
+        request=ctx.request, spec=spec.model_dump_json(indent=1),
+        artifacts=json.dumps({"full_query": art.full_query(), "expectations": [e.model_dump() for e in art.expectations],
+                              "table_comment": art.table_comment, "column_comments": art.column_comments,
+                              "notes": art.notes}, indent=1),
+        checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:200]})" for c in checks))
+    await ctx.event("stage", {"stage": "critic", "text": "Critic reviewing (DeepSeek)"})
+    last_error = ""
+    for _ in range(2):  # one retry on an unparseable reply
+        try:
+            verdict = CriticVerdict.model_validate(await deepseek_json(prompt, ctx.usage))
+            if verdict.verdict == "revise" and not verdict.high():
+                verdict = verdict.model_copy(update={"verdict": "approve"})  # only high issues block
+            return verdict
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {str(e)[:200]}"
+    return CriticVerdict(verdict="revise", summary=f"critic failed twice ({last_error}); escalating to a human",
+                         issues=[])
