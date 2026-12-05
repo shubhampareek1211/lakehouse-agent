@@ -48,5 +48,35 @@ def main() -> None:
               f"secret written to .env")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and not __import__("sys").argv[1:]:
     main()
+
+
+def grant_sp_user_role() -> None:
+    """Give the admin running setup the servicePrincipal.user role on both SPs, which Databricks requires
+    before a pipeline's run_as can be set to that SP. Existing grant rules are kept."""
+    from databricks.sdk.service.iam import GrantRule, RuleSetUpdateRequest
+    w = admin_client()
+    me = f"users/{w.current_user.me().user_name}"
+    account = w.config.account_id
+    for name in SPS:
+        sp = list(w.service_principals.list(filter=f'displayName eq "{name}"'))[0]
+        rs_name = f"accounts/{account}/servicePrincipals/{sp.application_id}/ruleSets/default"
+        rs = w.account_access_control_proxy.get_rule_set(name=rs_name, etag="")
+        rules = list(rs.grant_rules or [])
+        role = "roles/servicePrincipal.user"
+        rule = next((r for r in rules if r.role == role), None)
+        if rule and me in (rule.principals or []):
+            print(f"{name}: {me} already has {role}")
+            continue
+        if rule:
+            rule.principals = list(rule.principals or []) + [me]
+        else:
+            rules.append(GrantRule(role=role, principals=[me]))
+        w.account_access_control_proxy.update_rule_set(
+            name=rs_name, rule_set=RuleSetUpdateRequest(name=rs_name, etag=rs.etag, grant_rules=rules))
+        print(f"{name}: granted {role} to {me}")
+
+
+if __name__ == "__main__" and __import__("sys").argv[1:] == ["--grant-user-role"]:
+    grant_sp_user_role()

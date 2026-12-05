@@ -1,0 +1,111 @@
+"""Upload pipeline SQL to the workspace and create the prod + dev Lakeflow pipelines (plan steps 0.8-0.9).
+
+  uv run scripts/setup_pipelines.py              # upload files, create/update both pipelines (no run)
+  uv run scripts/setup_pipelines.py --run        # ...then run prod and dev once and report counts + expectations
+
+prod: reads raw.tlc, publishes bronze/silver/gold, runs as promoter-sp. Its analyst/ folder receives promotions.
+dev:  reads sandbox.raw_dev, publishes ONLY to sandbox, runs as agent-sp. The agent writes into its analyst/ folder.
+Both are serverless and triggered (not continuous). Pipeline ids are written to .env.
+"""
+import argparse
+import time
+from pathlib import Path
+
+from databricks.sdk.service import pipelines as p
+from databricks.sdk.service.workspace import ImportFormat
+
+from admin import admin_client, config, run_sql
+from create_service_principals import set_env
+
+SRC = config.ROOT / "pipelines"
+C = config.CATALOG
+VOL = f"/Volumes/{C}"
+
+PIPELINES = {
+    "prod": dict(name="lakehouse-agent-prod", root=config.PROD_ROOT, sp_env="PROMOTER_CLIENT_ID",
+                 id_env="PROD_PIPELINE_ID", schema="bronze", development=False,
+                 folders=("bronze", "silver", "gold"),
+                 conf={"bronze": "bronze", "silver": "silver", "gold": "gold",
+                       "source_path": f"{VOL}/raw/tlc/yellow/", "zones_path": f"{VOL}/raw/tlc/zones/"}),
+    "dev": dict(name="lakehouse-agent-dev", root=config.DEV_ROOT, sp_env="DATABRICKS_CLIENT_ID",
+                id_env="DEV_PIPELINE_ID", schema="sandbox", development=True,
+                folders=("bronze", "silver"),
+                conf={"bronze": "sandbox", "silver": "sandbox", "gold": "sandbox",
+                      "source_path": f"{VOL}/sandbox/raw_dev/yellow/", "zones_path": f"{VOL}/sandbox/raw_dev/zones/"}),
+}
+
+
+def upload(w, spec: dict) -> None:
+    for folder in spec["folders"]:
+        for f in sorted((SRC / folder).glob("*.sql")):
+            dest = f"{spec['root']}/{folder}/{f.name}"
+            w.workspace.upload(dest, f.read_bytes(), format=ImportFormat.RAW, overwrite=True)
+            print(f"  uploaded {dest}")
+
+
+def ensure_pipeline(w, kind: str, spec: dict) -> str:
+    import os
+    sp = os.environ[spec["sp_env"]]
+    args = dict(name=spec["name"], catalog=C, schema=spec["schema"], serverless=True, continuous=False,
+                development=spec["development"], channel="CURRENT", configuration=spec["conf"],
+                root_path=spec["root"],
+                libraries=[p.PipelineLibrary(glob=p.PathPattern(include=f"{spec['root']}/**"))],
+                run_as=p.RunAs(service_principal_name=sp))
+    existing = [x for x in w.pipelines.list_pipelines(filter=f"name LIKE '{spec['name']}'")]
+    if existing:
+        pid = existing[0].pipeline_id
+        w.pipelines.update(pipeline_id=pid, **args)
+        print(f"  updated {kind} pipeline {pid}")
+    else:
+        pid = w.pipelines.create(**args).pipeline_id
+        print(f"  created {kind} pipeline {pid}")
+    set_env(spec["id_env"], pid)
+    return pid
+
+
+def run_once(w, kind: str, pid: str) -> bool:
+    update_id = w.pipelines.start_update(pipeline_id=pid).update_id
+    print(f"  {kind}: update {update_id} started")
+    t0 = time.monotonic()
+    while True:
+        u = w.pipelines.get_update(pipeline_id=pid, update_id=update_id).update
+        state = u.state.value if u.state else "?"
+        if state in ("COMPLETED", "FAILED", "CANCELED"):
+            break
+        time.sleep(15)
+    print(f"  {kind}: {state} after {time.monotonic() - t0:.0f}s")
+    if state != "COMPLETED":
+        for e in w.pipelines.list_pipeline_events(pipeline_id=pid, max_results=50):
+            if e.level and e.level.value == "ERROR":
+                print(f"    ERROR {e.message[:300]}")
+    return state == "COMPLETED"
+
+
+def report(w, kind: str) -> None:
+    schemas = {"prod": [("bronze", "yellow_trips"), ("bronze", "taxi_zones"), ("silver", "trips"),
+                        ("gold", "daily_trips_by_borough"), ("gold", "monthly_revenue_by_vendor")],
+               "dev": [("sandbox", "yellow_trips"), ("sandbox", "taxi_zones"), ("sandbox", "trips")]}[kind]
+    for s, t in schemas:
+        n = run_sql(w, f"SELECT count(*) FROM {C}.{s}.{t}", quiet=True)[0][0]
+        print(f"    {s}.{t}: {int(n):,} rows")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", action="store_true", help="run prod and dev once (serverless, billable)")
+    ap.add_argument("--only", choices=["prod", "dev"])
+    args = ap.parse_args()
+    import dotenv
+    dotenv.load_dotenv(config.ROOT / ".env", override=True)
+    w = admin_client()
+    ids = {}
+    for kind, spec in PIPELINES.items():
+        if args.only and kind != args.only:
+            continue
+        print(f"{kind}:")
+        upload(w, spec)
+        ids[kind] = ensure_pipeline(w, kind, spec)
+    if args.run:
+        for kind, pid in ids.items():
+            if run_once(w, kind, pid):
+                report(w, kind)

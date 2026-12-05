@@ -12,7 +12,9 @@ import config  # noqa: E402
 
 
 def admin_client() -> WorkspaceClient:
-    return WorkspaceClient(profile=config.ADMIN_PROFILE)
+    """The human admin's CLI login. auth_type is pinned so the agent-sp credentials that .env puts in the
+    environment (DATABRICKS_CLIENT_ID/SECRET) can never be picked up by a setup script."""
+    return WorkspaceClient(profile=config.ADMIN_PROFILE, auth_type="databricks-cli")
 
 
 def run_sql(w: WorkspaceClient, sql: str, quiet: bool = False) -> list[list]:
