@@ -27,7 +27,7 @@ AGENT_SP_CLIENT_ID       =            # Databricks-managed service principal: re
 PROMOTER_SP_CLIENT_ID    =            # Databricks-managed service principal: used only by the promote step
 DEV_PIPELINE_ID          =            # created in M0
 PROD_PIPELINE_ID         =            # created in M0
-MLFLOW_EXPERIMENT        =            # e.g. /Shared/lakehouse-agent
+MLFLOW_EXPERIMENT        = /Shared/lakehouse-agent-traces
 
 # Google Cloud (LLMs + hosting)
 GCP_PROJECT_ID           =

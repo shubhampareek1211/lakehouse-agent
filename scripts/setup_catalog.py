@@ -65,6 +65,16 @@ def setup(w) -> None:
     for f in FOLDERS:
         w.workspace.mkdirs(f)
         print(f"  ok  {f}")
+    print("MLflow experiment")
+    exp = experiment(w)
+    print(f"  ok  {config.MLFLOW_EXPERIMENT} (id {exp})")
+
+
+def experiment(w) -> str:
+    try:
+        return w.experiments.get_by_name(config.MLFLOW_EXPERIMENT).experiment.experiment_id
+    except Exception:
+        return w.experiments.create_experiment(name=config.MLFLOW_EXPERIMENT).experiment_id
 
 
 def find_sp(w, name: str) -> str:
@@ -104,6 +114,12 @@ def grants(w) -> None:
             ws.WorkspaceObjectAccessControlRequest(service_principal_name=sp,
                                                    permission_level=ws.WorkspaceObjectPermissionLevel.CAN_MANAGE)])
         print(f"  ok  CAN_MANAGE {root} -> {sp}")
+    from databricks.sdk.service import ml
+    w.experiments.update_permissions(experiment(w), access_control_list=[
+        ml.ExperimentAccessControlRequest(service_principal_name=sp,
+                                          permission_level=ml.ExperimentPermissionLevel.CAN_EDIT)
+        for sp in (agent, promoter)])
+    print(f"  ok  CAN_EDIT {config.MLFLOW_EXPERIMENT} -> both service principals")
 
 
 if __name__ == "__main__":

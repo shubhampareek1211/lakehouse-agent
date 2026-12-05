@@ -36,7 +36,7 @@ PROD_PIPELINE_ID = _opt("PROD_PIPELINE_ID")
 WORKSPACE_ROOT = "/Workspace/Shared/lakehouse-agent"
 DEV_ROOT = f"{WORKSPACE_ROOT}/dev"
 PROD_ROOT = f"{WORKSPACE_ROOT}/prod"
-MLFLOW_EXPERIMENT = _opt("MLFLOW_EXPERIMENT", "/Shared/lakehouse-agent")
+MLFLOW_EXPERIMENT = _opt("MLFLOW_EXPERIMENT", "/Shared/lakehouse-agent-traces")
 ADMIN_PROFILE = _opt("ADMIN_PROFILE", "lakehouse-admin")  # setup scripts only
 
 # Vertex AI ----------------------------------------------------------------------------------------
