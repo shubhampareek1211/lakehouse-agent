@@ -23,16 +23,36 @@ VOL = f"/Volumes/{C}"
 
 PIPELINES = {
     "prod": dict(name="lakehouse-agent-prod", root=config.PROD_ROOT, sp_env="PROMOTER_CLIENT_ID",
-                 id_env="PROD_PIPELINE_ID", schema="bronze", development=False,
+                 id_env="PROD_PIPELINE_ID", schema="bronze", development=True,  # production mode (auto-retry) only for the demo
                  folders=("bronze", "silver", "gold"),
                  conf={"bronze": "bronze", "silver": "silver", "gold": "gold",
-                       "source_path": f"{VOL}/raw/tlc/yellow/", "zones_path": f"{VOL}/raw/tlc/zones/"}),
+                       "source_path": f"{VOL}/raw/tlc/yellow/", "zones_table": f"{C}.raw.taxi_zones"}),
     "dev": dict(name="lakehouse-agent-dev", root=config.DEV_ROOT, sp_env="DATABRICKS_CLIENT_ID",
                 id_env="DEV_PIPELINE_ID", schema="sandbox", development=True,
                 folders=("bronze", "silver"),
                 conf={"bronze": "sandbox", "silver": "sandbox", "gold": "sandbox",
-                      "source_path": f"{VOL}/sandbox/raw_dev/yellow/", "zones_path": f"{VOL}/sandbox/raw_dev/zones/"}),
+                      "source_path": f"{VOL}/sandbox/raw_dev/yellow/", "zones_table": f"{C}.raw.taxi_zones"}),
 }
+
+
+def load_zones(w) -> None:
+    """The zone lookup is static reference data: one plain Delta table both pipelines join to."""
+    run_sql(w, f"CREATE OR REPLACE TABLE {C}.raw.taxi_zones COMMENT 'NYC TLC taxi zone lookup: one row per "
+               f"location_id with borough, zone and service zone. Static reference data loaded by setup.' AS "
+               f"SELECT CAST(LocationID AS INT) AS location_id, Borough AS borough, Zone AS zone, "
+               f"trim(service_zone) AS service_zone FROM read_files('{VOL}/raw/tlc/zones/', format => 'csv', "
+               f"header => true)")
+
+
+def remove_stale(w, spec: dict) -> None:
+    """Delete workspace files that no longer exist in the repo (so the pipeline drops those datasets)."""
+    for folder in spec["folders"]:
+        keep = {f.name for f in (SRC / folder).glob("*.sql")}
+        for obj in w.workspace.list(f"{spec['root']}/{folder}"):
+            name = obj.path.rsplit("/", 1)[-1]
+            if name.endswith(".sql") and name not in keep:
+                w.workspace.delete(obj.path)
+                print(f"  removed stale {obj.path}")
 
 
 def upload(w, spec: dict) -> None:
@@ -82,9 +102,9 @@ def run_once(w, kind: str, pid: str) -> bool:
 
 
 def report(w, kind: str) -> None:
-    schemas = {"prod": [("bronze", "yellow_trips"), ("bronze", "taxi_zones"), ("silver", "trips"),
+    schemas = {"prod": [("bronze", "yellow_trips"), ("raw", "taxi_zones"), ("silver", "trips"),
                         ("gold", "daily_trips_by_borough"), ("gold", "monthly_revenue_by_vendor")],
-               "dev": [("sandbox", "yellow_trips"), ("sandbox", "taxi_zones"), ("sandbox", "trips")]}[kind]
+               "dev": [("sandbox", "yellow_trips"), ("sandbox", "trips")]}[kind]
     for s, t in schemas:
         n = run_sql(w, f"SELECT count(*) FROM {C}.{s}.{t}", quiet=True)[0][0]
         print(f"    {s}.{t}: {int(n):,} rows")
@@ -98,11 +118,13 @@ if __name__ == "__main__":
     import dotenv
     dotenv.load_dotenv(config.ROOT / ".env", override=True)
     w = admin_client()
+    load_zones(w)
     ids = {}
     for kind, spec in PIPELINES.items():
         if args.only and kind != args.only:
             continue
         print(f"{kind}:")
+        remove_stale(w, spec)
         upload(w, spec)
         ids[kind] = ensure_pipeline(w, kind, spec)
     if args.run:

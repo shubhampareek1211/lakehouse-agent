@@ -1,4 +1,6 @@
 -- Silver: typed, cleaned trips joined to pickup and dropoff zones, with data quality expectations.
+-- ${zones_table} is the static reference table raw.taxi_zones (loaded once by setup_pipelines.py), not a pipeline
+-- dataset: as a dataset it was computed after silver on fresh builds, which left every borough NULL.
 CREATE OR REFRESH MATERIALIZED VIEW ${silver}.trips (
   CONSTRAINT non_negative_fare EXPECT (fare_amount >= 0) ON VIOLATION DROP ROW,
   CONSTRAINT pickup_before_dropoff EXPECT (pickup_ts < dropoff_ts) ON VIOLATION DROP ROW,
@@ -35,5 +37,5 @@ AS SELECT
   dz.zone    AS dropoff_zone,
   t.source_file
 FROM ${bronze}.yellow_trips t
-LEFT JOIN ${bronze}.taxi_zones pz ON CAST(t.PULocationID AS INT) = pz.location_id
-LEFT JOIN ${bronze}.taxi_zones dz ON CAST(t.DOLocationID AS INT) = dz.location_id;
+LEFT JOIN ${zones_table} pz ON CAST(t.PULocationID AS INT) = pz.location_id
+LEFT JOIN ${zones_table} dz ON CAST(t.DOLocationID AS INT) = dz.location_id;

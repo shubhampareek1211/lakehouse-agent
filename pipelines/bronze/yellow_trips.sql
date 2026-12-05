@@ -2,6 +2,9 @@
 -- ${bronze} / ${source_path} come from the pipeline configuration (prod: bronze + raw.tlc; dev: sandbox + raw_dev).
 CREATE OR REFRESH STREAMING TABLE ${bronze}.yellow_trips
 COMMENT 'Raw NYC TLC yellow taxi trips (one row per trip record), ingested with Auto Loader. New columns are added automatically; values that do not fit the schema land in _rescued_data. source_file records the landed file.'
+-- The TLC Parquet timestamps are TIMESTAMP_NTZ (NYC wall clock). Bronze keeps them raw, which needs this Delta
+-- feature; silver casts them to TIMESTAMP.
+TBLPROPERTIES ('delta.feature.timestampNtz' = 'supported')
 AS SELECT
   *,
   _metadata.file_name AS source_file,

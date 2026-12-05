@@ -101,6 +101,13 @@ def grants(w) -> None:
         run_sql(w, f"GRANT USE SCHEMA, SELECT, MODIFY, CREATE TABLE, CREATE MATERIALIZED VIEW "
                    f"ON SCHEMA {C}.{s} TO `{promoter}`")
     run_sql(w, f"GRANT USE SCHEMA, SELECT ON SCHEMA {C}.sandbox TO `{promoter}`")
+    # The human admin: read-only on everything the project creates. Pipeline tables are owned by the SPs they run
+    # as, so without this the admin cannot query or browse them.
+    me = w.current_user.me().user_name
+    for s in SCHEMAS:
+        run_sql(w, f"GRANT USE SCHEMA, SELECT ON SCHEMA {C}.{s} TO `{me}`")
+    for v in VOLUMES:
+        run_sql(w, f"GRANT READ VOLUME ON VOLUME {C}.{v} TO `{me}`")
     print("Warehouse + folder permissions")
     from databricks.sdk.service import sql as dbsql
     from databricks.sdk.service import workspace as ws
