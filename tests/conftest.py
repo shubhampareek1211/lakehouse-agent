@@ -1,0 +1,67 @@
+"""Offline fixtures: a DuckDB stand-in for the SQL warehouse, so checker logic is tested without Databricks.
+
+DuckRunner transpiles Databricks SQL to DuckDB with sqlglot and flattens catalog.schema.table to schema__table.
+"""
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+import sqlglot
+from sqlglot import exp
+
+
+def _flatten(node: exp.Expression) -> exp.Expression:
+    if isinstance(node, exp.Table) and node.db:
+        return exp.Table(this=exp.to_identifier(f"{node.db}__{node.name}"), alias=node.args.get("alias"))
+    return node
+
+
+class DuckRunner:
+    def __init__(self, con: duckdb.DuckDBPyConnection):
+        self.con = con
+        self.statements: list[str] = []
+
+    def translate(self, statement: str) -> str:
+        explain = statement.lstrip().upper().startswith("EXPLAIN ")
+        body = statement.lstrip()[8:] if explain else statement
+        tree = sqlglot.parse_one(body, read="databricks").transform(_flatten)
+        return ("EXPLAIN " if explain else "") + tree.sql(dialect="duckdb")
+
+    def sql(self, statement: str, params: dict | None = None, max_rows: int = 50, raise_on_error: bool = True):
+        self.statements.append(statement)
+        try:
+            cur = self.con.execute(self.translate(statement))
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = [list(r) for r in cur.fetchmany(max_rows + 1)] if cur.description else []
+            return SimpleNamespace(columns=cols, rows=rows[:max_rows], row_count=len(rows[:max_rows]),
+                                   truncated=len(rows) > max_rows, error=None)
+        except Exception as e:
+            if raise_on_error:
+                raise
+            return SimpleNamespace(columns=[], rows=[], row_count=0, truncated=False, error=str(e))
+
+
+@pytest.fixture()
+def duck() -> DuckRunner:
+    """silver__trips: 12 trips over 2 days and 2 airports, with known edge cases:
+    2 trips have fare_amount <= 0, 3 have passenger_count NULL, 1 is outside the airports."""
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE silver__trips (pickup_date DATE, pickup_zone VARCHAR, fare_amount DOUBLE,
+                   tip_amount DOUBLE, passenger_count INTEGER, trip_distance DOUBLE)""")
+    rows = [
+        ("2024-01-01", "JFK Airport", 70.0, 14.0, 1, 17.0),
+        ("2024-01-01", "JFK Airport", 60.0, 0.0, None, 16.0),
+        ("2024-01-01", "JFK Airport", -5.0, 0.0, 1, 0.1),      # negative fare
+        ("2024-01-01", "LaGuardia Airport", 30.0, 6.0, 2, 9.0),
+        ("2024-01-01", "LaGuardia Airport", 0.0, 0.0, None, 0.0),  # zero fare
+        ("2024-01-02", "JFK Airport", 80.0, 16.0, 1, 18.0),
+        ("2024-01-02", "LaGuardia Airport", 40.0, 8.0, None, 10.0),
+        ("2024-01-02", "LaGuardia Airport", 35.0, 0.0, 3, 9.5),
+        ("2024-01-02", "Midtown Center", 12.0, 2.0, 1, 1.5),    # not an airport
+        ("2024-01-01", "LaGuardia Airport", 25.0, 5.0, 1, 7.0),
+        ("2024-01-02", "JFK Airport", 65.0, 13.0, 2, 17.5),
+        ("2024-01-01", "JFK Airport", 75.0, 10.0, 1, 18.0),
+    ]
+    con.executemany("INSERT INTO silver__trips VALUES (?, ?, ?, ?, ?, ?)", rows)
+    con.execute("CREATE SCHEMA IF NOT EXISTS main")
+    return DuckRunner(con)
