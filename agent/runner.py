@@ -29,7 +29,11 @@ def mcp_url() -> str:
     return os.environ.get("MCP_URL") or f"http://127.0.0.1:{os.environ.get('PORT', '8080')}/mcp/"
 
 
-def toolset(ctx: RunContext, tools: list[str], eval_cache: bool = False) -> McpToolset:
+def toolset(ctx: RunContext, tools: list[str], eval_cache: bool | None = None) -> McpToolset:
+    """`eval_cache` None means LAKEHOUSE_EVAL_CACHE=1 in the environment (set by evals/task.py), so eval runs get the
+    cached read-only tools (identical data across variants, no re-billed discovery) without new orchestrator args."""
+    if eval_cache is None:
+        eval_cache = os.environ.get("LAKEHOUSE_EVAL_CACHE") == "1"
     headers = {"Authorization": f"Bearer {config.MCP_TOKEN}", "X-Run-Id": ctx.run_id}
     if eval_cache:
         headers["X-Eval-Cache"] = "1"

@@ -1,0 +1,8 @@
+id: explore_manhattan_avg_distance_jan
+kind: explore
+request: >-
+  What was the average trip distance, in miles, of taxi trips picked up in Manhattan in January 2024? Treat
+  trip_distance above 100 miles as data errors and leave those trips out.
+reference_sql: reference/explore_manhattan_avg_distance_jan.sql
+tolerance: 0.01
+notes: Outlier policy stated in the question (trip_distance > 100 excluded); without it the mean is dominated by outliers.

@@ -1,0 +1,8 @@
+id: explore_busiest_airport_may
+kind: explore
+request: Which of the three NYC airports had the most taxi pickups in May 2024, and how many pickups was that?
+reference_sql: reference/explore_busiest_airport_may.sql
+tolerance: 0.001
+notes: >-
+  The reference row has a string cell (the airport) and a count. String cells must appear in the answer (matched on
+  their first word, e.g. 'JFK' for 'JFK Airport'); the count within 0.1% or the answer's written precision.

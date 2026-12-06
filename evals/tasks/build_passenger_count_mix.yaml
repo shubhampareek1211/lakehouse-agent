@@ -1,0 +1,24 @@
+id: build_passenger_count_mix
+kind: build
+request: >-
+  Create passenger_count_mix: one row per passenger_count for Jan to Jun 2024 trips, including a row for trips whose
+  passenger_count is NULL, with columns passenger_count, trip_count, avg_total_amount and pct_of_trips (trip_count
+  as a percentage of all trips in the table, 0-100). Apply no outlier filter.
+reference_sql: reference/build_passenger_count_mix.sql
+tolerance: 0.01
+gold_spec:
+  goal: Trips and average total by passenger count (NULL as its own row), 2024 H1
+  output_name: passenger_count_mix
+  source_tables: [databrickslearning.silver.trips]
+  grain: [passenger_count]
+  required_columns: [passenger_count, trip_count, avg_total_amount, pct_of_trips]
+  constraints:
+    - {kind: nulls_kept, column: passenger_count}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: value_range, column: pct_of_trips, min: 0, max: 100}
+    - {kind: grain_unique, columns: [passenger_count]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    avg_total_amount: mean of total_amount
+    pct_of_trips: trip_count * 100 / total trips in the table
+notes: pct_of_trips needs a window over the aggregate (sum(count(*)) OVER ()), which select_sql allows.

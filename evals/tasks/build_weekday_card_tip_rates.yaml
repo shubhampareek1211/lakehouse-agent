@@ -1,0 +1,28 @@
+id: build_weekday_card_tip_rates
+kind: build
+slow: true
+request: >-
+  Create weekday_card_tip_rates: for credit card trips only (payment_type = 1) with fare_amount > 0 in Jan to Jun
+  2024, one row per pickup_dow (dayofweek(pickup_date): 1 = Sunday ... 7 = Saturday) with columns pickup_dow,
+  trip_count, avg_tip_pct (average over trips of tip_amount / fare_amount * 100) and median_tip_amount. Apply no
+  other outlier filter.
+reference_sql: reference/build_weekday_card_tip_rates.sql
+tolerance: 0.01
+gold_spec:
+  goal: Credit-card tip rates by day of week, 2024 H1
+  output_name: weekday_card_tip_rates
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_dow]
+  required_columns: [pickup_dow, trip_count, avg_tip_pct, median_tip_amount]
+  constraints:
+    - {kind: rows_excluded, predicate: "payment_type <> 1"}
+    - {kind: rows_excluded, predicate: "fare_amount <= 0"}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: value_range, column: pickup_dow, min: 1, max: 7}
+    - {kind: grain_unique, columns: [pickup_dow]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    pickup_dow: dayofweek(pickup_date), 1 = Sunday ... 7 = Saturday
+    avg_tip_pct: mean over trips of tip_amount / fare_amount * 100
+    median_tip_amount: median(tip_amount)
+notes: Outlier policy fare_amount <= 0 excluded only. Slow tier on (second slow-tier sample).
