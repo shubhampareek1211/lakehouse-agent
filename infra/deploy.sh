@@ -9,8 +9,8 @@
 #   infra/deploy.sh all             build + deploy
 #   infra/deploy.sh url | revisions | rollback REVISION | latest
 #
-# Options (env): DRY_RUN=1 prints the commands instead of running them; CPU_ALWAYS_ON=1 deploys with
-# --no-cpu-throttling (instance-based billing; see docs/DEPLOY.md); ALLOW_DIRTY=1 builds uncommitted changes.
+# Options (env): DRY_RUN=1 prints the commands instead of running them; CPU_ALWAYS_ON=1 (the default) deploys with
+# --no-cpu-throttling (instance-based billing; see docs/DEPLOY.md), CPU_ALWAYS_ON=0 throttles outside requests; ALLOW_DIRTY=1 builds uncommitted changes.
 #
 # Why these settings:
 #   --max-instances 1   run locks, the dev-pipeline lock and stream tickets live in process memory
@@ -111,7 +111,7 @@ cmd_deploy() {
   envs="$(env_vars_arg)"
   secs="$(secrets_arg)"
   local cpu_flag=--cpu-throttling
-  [[ "${CPU_ALWAYS_ON:-0}" == 1 ]] && cpu_flag=--no-cpu-throttling
+  [[ "${CPU_ALWAYS_ON:-1}" == 1 ]] && cpu_flag=--no-cpu-throttling   # default on (decided 12/6 for the demo)
   log "== Deploy $SERVICE ($REGION) image $IMAGE:$tag"
   log "   env: $(printf '%s' "$envs" | sed -E 's/^\^@@\^//; s/=[^@]*(@@|$)/ /g')"   # names only
   log "   secrets: $(printf '%s' "$secs" | sed -E 's/=[^,]*//g; s/,/ /g')"

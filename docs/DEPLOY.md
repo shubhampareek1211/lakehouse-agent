@@ -37,10 +37,11 @@ even in a dry run.
     - `MCP_TOKEN` for `/mcp`.
 
     Replay of recorded runs is public on purpose.
-- **CPU allocation**: the default is request-based billing with CPU throttled outside requests. A build or explore
+- **CPU allocation** (decided 12/6: CPU always on, the scripts' default; `CPU_ALWAYS_ON=0` reverts): with
+  request-based billing the CPU is throttled outside requests. A build or explore
   run executes inside its SSE request, so it has full CPU while the browser stays connected. If the browser
   disconnects, `app.py` lets the run finish in the background, but with throttled CPU it crawls until the next
-  request arrives. For demo days, deploy with `CPU_ALWAYS_ON=1 infra/deploy.sh deploy <tag>`. That uses
+  request arrives. So the scripts deploy with CPU always on. That uses
   `--no-cpu-throttling` (instance-based billing): the instance is billed while it is up, and it still scales to zero
   about 15 minutes after the last request.
 - **Region**: `us-west1`, close to the Databricks workspace (Azure westus2). Vertex calls use location `global`.
@@ -82,7 +83,7 @@ files). Prerequisites:
 Legend: **[outward]** changes cloud state. **[billable]** costs money (mostly within free tiers, see Cost).
 
 ```bash
-export PROJECT_ID=<gcp project>          # e.g. the project Pulse runs in; never hard-coded in the scripts
+# PROJECT_ID defaults to phonic-weaver-475017-n1 (infra/common.sh); export PROJECT_ID=... to override
 export REGION=us-west1                   # optional
 
 # 0. Offline checks (nothing leaves the machine)

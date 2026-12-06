@@ -16,7 +16,7 @@ ENV_FILE="${ENV_FILE:-$REPO_ROOT/.env}"
 DRY_RUN="${DRY_RUN:-0}"
 
 # ---------------------------------------------------------------------------------------------- names
-: "${PROJECT_ID:?Set PROJECT_ID to the GCP project to deploy into (e.g. export PROJECT_ID=my-project)}"
+PROJECT_ID="${PROJECT_ID:-phonic-weaver-475017-n1}"   # deploy project (chosen 12/6; same as GOOGLE_CLOUD_PROJECT for Vertex)
 REGION="${REGION:-us-west1}"              # near the Databricks workspace (Azure westus2); Vertex uses "global"
 SERVICE="${SERVICE:-lakehouse-agent}"
 AR_REPO="${AR_REPO:-lakehouse-agent}"      # Artifact Registry docker repository
