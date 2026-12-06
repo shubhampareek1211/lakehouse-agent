@@ -35,8 +35,15 @@ def record_finding(category: str, summary: str, root_cause: str = "", fix: str =
                    tables: list[str] | None = None) -> FindingRecorded:
     """Remember a diagnosed issue and how it was fixed, for future investigations. category: e.g.
     schema_drift, type_change, duplicate_file, null_spike, bad_join_key, missing_partition, late_data, other."""
+    return save_finding(category, summary, root_cause, fix, tables, run_id=current_run_id())
+
+
+def save_finding(category: str, summary: str, root_cause: str = "", fix: str = "", tables: list[str] | None = None,
+                 *, run_id: str | None) -> FindingRecorded:
+    """For trusted callers (agent/promote.py after a human approval), which know the run id; the MCP tool above
+    takes it from the request headers only, so the model can't attribute a finding to another run."""
     f = Finding(finding_id=str(uuid.uuid4()), category=category, summary=summary[:500], root_cause=root_cause[:1500],
-                fix=fix[:1500], tables=tables or [], run_id=current_run_id())
+                fix=fix[:1500], tables=tables or [], run_id=run_id)
     client().ops_insert("findings", [{"finding_id": f.finding_id, "category": category, "summary": f.summary,
                                       "payload": f.model_dump_json()}])
     return FindingRecorded(ok=True, finding_id=f.finding_id)

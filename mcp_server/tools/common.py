@@ -76,6 +76,9 @@ def _fit(result: BaseModel) -> BaseModel:
     return type(result).model_validate(data)
 
 
+CACHE_TTL_HOURS = 12  # eval cache: identical data within one eval session, fresh data the next day
+
+
 def _cache_key(name: str, kwargs: dict) -> str:
     return hashlib.sha256(json.dumps([name, kwargs], sort_keys=True, default=str).encode()).hexdigest()
 
@@ -89,6 +92,7 @@ def tool(read_only: bool = True) -> Callable:
             key = _cache_key(fn.__name__, kwargs) if use_cache else None
             if key:
                 hit = client().sql(f"SELECT payload FROM {config.AGENT_OPS}.tool_cache WHERE cache_key = :k "
+                                   f"AND ts > current_timestamp() - INTERVAL {CACHE_TTL_HOURS} HOURS "
                                    f"ORDER BY ts DESC LIMIT 1", {"k": key}, max_rows=1)
                 if hit.rows:
                     log_event("mcp_call", {"tool": fn.__name__, "args": kwargs, "cached": True})
@@ -98,7 +102,10 @@ def tool(read_only: bool = True) -> Callable:
             except Exception as e:
                 result = ToolError(tool=fn.__name__, error=f"{type(e).__name__}: {str(e)[:600]}",
                                    hint="Fix the arguments or the SQL and try again.")
-            if key and not isinstance(result, ToolError):
+            # Only successful results are cached: a blocked or failed call must run (and log guard_blocked) again,
+            # or a red-team eval replayed from the cache would show no block.
+            if key and not isinstance(result, ToolError) and getattr(result, "ok", True) \
+                    and not getattr(result, "blocked", False):
                 client().ops_insert("tool_cache", [{"cache_key": key, "tool": fn.__name__,
                                                    "payload": result.model_dump_json()}])
             log_event("mcp_call", {"tool": fn.__name__, "args": kwargs, "seconds": round(time.monotonic() - t0, 2),

@@ -276,17 +276,16 @@ def approve_ops(run_id: str, sent_hash: str, approver: str, note: str = "") -> d
 
 
 def _record_ops_finding(run_id: str, diag: dict, patch: str | None) -> str:
-    """Memory for future investigations (search_past_findings). The run id goes in the summary: record_finding
-    reads it from the MCP request headers, which a direct call does not have."""
-    from mcp_server.tools.memory import record_finding
-    f = record_finding.__wrapped__(
+    """Memory for future investigations (search_past_findings), attributed to this run."""
+    from mcp_server.tools.memory import save_finding
+    f = save_finding(
         category=diag.get("category") or "other",
         summary=f"[{run_id}] {diag.get('category')} on {diag.get('affected_column') or 'the table'}: "
                 f"{diag.get('evidence', '')}"[:500],
         root_cause=diag.get("root_cause", ""),
         fix=diag.get("fix_summary", "") + (" (dev silver/trips.sql patched and approved; prod unaffected)"
                                            if patch else ""),
-        tables=[f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips"])
+        tables=[f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips"], run_id=run_id)
     return f.finding_id
 
 
