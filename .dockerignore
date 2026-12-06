@@ -1,11 +1,28 @@
+# Docker build context = repo root (docker build -f infra/Dockerfile .). The Dockerfile copies an explicit list, so
+# this file is about keeping secrets and bulk out of the context that gets uploaded/sent, not about the image.
+# Secrets and local settings: never in the context.
 .env
-.venv
+.env.*
+*.pem
+*.key
+credentials*.json
+client_secret*.json
+# Local tooling, caches, worktrees (.claude/worktrees holds whole repo copies)
 .git
-__pycache__
+.github
+.claude
+.venv
+**/__pycache__
+**/*.pyc
 .pytest_cache
+.DS_Store
+# Not needed at runtime
 tests
 evals
 scripts
+docs
 data
 logs
+*.log
 *.md
+cloudbuild.yaml

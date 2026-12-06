@@ -1,0 +1,66 @@
+# Cloud Build: offline tests, image build, push, and (continuous deploy only) a new Cloud Run revision.
+#
+# Used two ways:
+#   1. Continuous deploy: a Cloud Build trigger on pushes to main (infra/cd.sh trigger). _DEPLOY=true.
+#   2. Manual: infra/deploy.sh build submits this file with _DEPLOY=false; deploy.sh then sets the full config.
+#
+# The deploy step only swaps the image (`gcloud run services update --image`). Env vars, secrets, service account,
+# limits (--max-instances 1, --timeout 3600, ...) are set once by infra/deploy.sh and persist across revisions,
+# so this file holds no settings and no secrets. It refuses to create the service: run infra/deploy.sh first.
+#
+# Tests gate the deploy: the image builds in parallel with the tests, but nothing is pushed unless both pass.
+steps:
+  - id: test
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        pip install --quiet --disable-pip-version-check --root-user-action=ignore uv==0.11.19
+        uv sync --frozen --quiet
+        uv run --frozen pytest -q
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['-']
+    args: ['build', '-f', 'infra/Dockerfile',
+           '-t', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$SHORT_SHA', '.']
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    waitFor: ['test', 'build']
+    args: ['push', '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$SHORT_SHA']
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    waitFor: ['push']
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        if [ "${_DEPLOY}" != "true" ]; then
+          echo "_DEPLOY=${_DEPLOY}: image pushed, deploy skipped (infra/deploy.sh deploys it)"
+          exit 0
+        fi
+        if ! gcloud run services describe "${_SERVICE}" --region "${_REGION}" --format='value(metadata.name)' >/dev/null; then
+          echo "Cloud Run service ${_SERVICE} does not exist in ${_REGION}: run infra/deploy.sh all once first"
+          exit 1
+        fi
+        gcloud run services update "${_SERVICE}" --region "${_REGION}" --quiet \
+          --image "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$SHORT_SHA" \
+          --update-labels "commit-sha=$SHORT_SHA"
+
+substitutions:
+  _REGION: us-west1
+  _SERVICE: lakehouse-agent
+  _AR_REPO: lakehouse-agent
+  _DEPLOY: 'true'
+
+options:
+  # Required with a user-managed build service account (the trigger's); also fine for manual builds.
+  logging: CLOUD_LOGGING_ONLY
+  substitutionOption: ALLOW_LOOSE
+
+timeout: 1800s

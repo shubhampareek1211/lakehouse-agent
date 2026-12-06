@@ -1,0 +1,20 @@
+# Source upload for the manual Cloud Build (infra/deploy.sh passes --ignore-file=infra/.gcloudignore).
+# Triggered builds (continuous deploy) clone the repo instead, where none of these files exist.
+# The build runs the offline tests first, so tests/ and evals/ (imported by some tests) stay in the upload.
+.gcloudignore
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+client_secret*.json
+.git/
+.claude/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+data/
+logs/
+*.log
