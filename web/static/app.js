@@ -91,16 +91,20 @@ function initBuild() {
       $("runPanel").classList.remove("hidden");
       $("runLink").textContent = runId; $("runLink").href = `/runs/${runId}`;
       $("timeline").innerHTML = "";
-      stream(`/api/runs/${runId}/build?passcode=${encodeURIComponent(pass())}&critic=${$("critic").checked}`,
+      const { ticket } = await api("/api/stream-ticket", { purpose: `build:${runId}`, passcode: pass() });
+      stream(`/api/runs/${runId}/build?ticket=${encodeURIComponent(ticket)}&critic=${$("critic").checked}`,
         () => item("stage", `Open the <a href="/runs/${runId}">run page</a> to approve or reject.`));
     } catch (e) { alertBox(e.message); $("buildBtn").disabled = false; }
   };
 }
 
 function initExplore() {
-  $("askBtn").onclick = () => {
+  $("askBtn").onclick = async () => {
     $("runPanel").classList.remove("hidden"); $("timeline").innerHTML = "";
-    stream(`/api/explore?q=${encodeURIComponent($("q").value)}&passcode=${encodeURIComponent(pass())}`);
+    try {
+      const { ticket } = await api("/api/stream-ticket", { purpose: "explore", passcode: pass() });
+      stream(`/api/explore?q=${encodeURIComponent($("q").value)}&ticket=${encodeURIComponent(ticket)}`);
+    } catch (e) { alertBox(e.message); }
   };
 }
 

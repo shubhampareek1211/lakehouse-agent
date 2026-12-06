@@ -92,7 +92,10 @@ def approve(run_id: str, sent_hash: str, approver: str, note: str = "") -> dict:
         if art is None or not stored:
             raise PromotionRefused("run has no checked artifacts to promote")
         actual = artifact_hash(art, run_id)
-        if not sent_hash or sent_hash != stored or actual != stored:
+        if not sent_hash:
+            raise PromotionRefused("the approval did not include the artifact fingerprint: the page is out of date. "
+                                   "Hard-reload the run page (Cmd+Shift+R) and approve again")
+        if sent_hash != stored or actual != stored:
             raise PromotionRefused("the artifacts changed since they were shown for approval (hash mismatch); "
                                    "reload the run page")
         text = prod_text(art, run_id, ctx.request)

@@ -14,11 +14,13 @@ API:    POST /api/spec                 extract a typed spec from a request (pass
 Run states move only along agent.context.TRANSITIONS; a request that doesn't fit the current state gets 409.
 """
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 from collections import OrderedDict
@@ -131,8 +133,23 @@ def _sse(work) -> StreamingResponse:
 
 
 # ------------------------------------------------------------------------------------------------- pages
+def _static_version() -> str:
+    """Content hash of the front-end files. Pages link /static/app.js?v=<this>, so a browser never runs a cached
+    app.js from an older deploy (that once sent approvals without the artifact hash)."""
+    h = hashlib.sha256()
+    for f in sorted((WEB / "static").glob("*")):
+        h.update(f.read_bytes())
+    return h.hexdigest()[:12]
+
+
+STATIC_V = _static_version()
+
+
 def _page(request: Request, name: str, **ctx) -> HTMLResponse:
-    return templates.TemplateResponse(request, name, {"samples": SAMPLES, "catalog": config.CATALOG, **ctx})
+    resp = templates.TemplateResponse(request, name, {"samples": SAMPLES, "catalog": config.CATALOG,
+                                                      "static_v": STATIC_V, **ctx})
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -221,9 +238,40 @@ async def api_confirm(run_id: str, body: ConfirmRequest):
     return {"ok": True}
 
 
+# Live streams use EventSource, which can only GET and can't send headers. So the passcode never goes in a URL (it
+# would land in access logs and browser history): the page POSTs it for a one-time ticket, valid 60 s, bound to one
+# purpose ("build:<run_id>" or "explore"), and opens the stream with the ticket.
+TICKET_TTL_S = 60
+_tickets: dict[str, tuple[str, float]] = {}
+
+
+class TicketRequest(BaseModel):
+    purpose: str
+    passcode: str | None = None
+
+
+@app.post("/api/stream-ticket")
+async def api_stream_ticket(body: TicketRequest):
+    if not (body.purpose == "explore" or re.fullmatch(r"build:[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}", body.purpose)):
+        raise HTTPException(400, "unknown purpose")
+    _check_live(body.passcode)
+    now = time.monotonic()
+    for k in [k for k, (_, exp) in _tickets.items() if exp < now]:
+        _tickets.pop(k, None)
+    ticket = secrets.token_urlsafe(24)
+    _tickets[ticket] = (body.purpose, now + TICKET_TTL_S)
+    return {"ticket": ticket}
+
+
+def _use_ticket(ticket: str | None, purpose: str) -> None:
+    got = _tickets.pop(ticket or "", None)  # single use
+    if not got or got[0] != purpose or got[1] < time.monotonic():
+        raise HTTPException(403, "Missing, expired or already-used stream ticket. Start the run again.")
+
+
 @app.get("/api/runs/{run_id}/build")
-async def api_build(run_id: str, passcode: str | None = None, critic: bool = True):
-    _check_live(passcode)
+async def api_build(run_id: str, ticket: str | None = None, critic: bool = True):
+    _use_ticket(ticket, f"build:{run_id}")
     from agent.context import StateError
     from agent.orchestrator import run_build, start_build
     try:  # 'building' is written and flushed before streaming starts, so a second request gets 409
@@ -239,8 +287,8 @@ async def api_build(run_id: str, passcode: str | None = None, critic: bool = Tru
 
 
 @app.get("/api/explore")
-async def api_explore(q: str, passcode: str | None = None):
-    _check_live(passcode)
+async def api_explore(q: str, ticket: str | None = None):
+    _use_ticket(ticket, "explore")
     from agent.orchestrator import run_explore
 
     async def work(emit):

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Lakehouse Agent{% endblock %}</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v={{ static_v }}">
 </head>
 <body>
   <header class="top">
@@ -19,7 +19,7 @@
   <main>{% block content %}{% endblock %}</main>
   <footer>NYC TLC yellow-taxi lakehouse on Azure Databricks &middot; catalog <code>{{ catalog }}</code> &middot;
     nothing reaches prod without a human</footer>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={{ static_v }}"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>
