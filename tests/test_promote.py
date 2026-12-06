@@ -93,6 +93,22 @@ def test_failed_prod_update_removes_file_then_rollback_allowed(prod):
     assert rb["status"] == "rolled_back" and len(prod.updates) == 1   # nothing to drop: no second update
 
 
+def test_rollback_of_a_promoted_run_drops_the_gold_table(prod):
+    """Lakeflow leaves a dataset's table behind when its file is removed: rollback must DROP it and confirm."""
+    ctx = make_run()
+    promote.approve(ctx.run_id, ctx.result["artifact_hash"], "alice")
+    prod.gold.add(ART.output_name)  # the promoted table exists
+    rb = promote.rollback(ctx.run_id)
+    assert rb["status"] == "rolled_back" and rb["table_dropped"] is True and PROD_FILE not in prod.files
+    assert prod.dropped == [f"{config.CATALOG}.gold.{ART.output_name}"] and ART.output_name not in prod.gold
+
+
+def test_drop_gold_never_touches_core_datasets(prod):
+    assert promote.drop_gold(prod, "daily_trips_by_borough")["table_dropped"] is False
+    assert promote.drop_gold(prod, "x; DROP SCHEMA gold")["table_dropped"] is False
+    assert prod.dropped == []
+
+
 def test_reject_only_from_awaiting_approval(prod):
     ctx = make_run()
     promote.approve(ctx.run_id, ctx.result["artifact_hash"], "alice")

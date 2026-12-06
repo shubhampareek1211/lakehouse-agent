@@ -30,6 +30,7 @@ class FakeDB:
         self.files: dict[str, str] = {}
         self.gold: set[str] = set()
         self.comments: dict[str, dict[str, str]] = {}
+        self.dropped: list[str] = []
         self.update_state = "COMPLETED"
         self.updates: list[dict] = []
         self.fail_insert_once: str | None = None
@@ -85,6 +86,10 @@ class FakeDB:
             m = re.match(r"ALTER MATERIALIZED VIEW (\S+) ALTER COLUMN (\w+) COMMENT '(.*)'$", st, re.S)
             if m:
                 self.comments.setdefault(m.group(1), {})[m.group(2)] = m.group(3).replace("\\'", "'")
+            return R([])
+        if st.startswith("DROP MATERIALIZED VIEW IF EXISTS "):
+            self.dropped.append(st.split()[-1])
+            self.gold.discard(st.split(".")[-1])
             return R([])
         if st.startswith("DESCRIBE TABLE"):
             cols = self.comments.get(st.split()[-1], {})

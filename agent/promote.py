@@ -8,7 +8,8 @@ approve(run_id, artifact_hash, approver):
     Then: write gold.<name> into the prod analyst folder -> prod update refreshing just that dataset -> UC tags -> column comments ->
     'promoted'. Any failure removes the prod file again and ends in 'promote_failed'.
 reject(run_id):   only from awaiting_approval; append 'rejected'.
-rollback(run_id): from promoted or promote_failed: delete the prod file, update prod (the dataset is dropped).
+rollback(run_id): from promoted or promote_failed: delete the prod file, update prod, then DROP the gold table
+                  (Lakeflow leaves it behind) and read back that it is gone.
 
 Trust split: decisions live in <catalog>.governance.approvals, which only promoter-sp can write (agent-sp can read).
 Run state and artifacts live in agent_ops, which agent-sp can write, so they are UNTRUSTED here: promote recomputes
@@ -19,6 +20,7 @@ import json
 
 import config
 from agent import guards
+from agent.artifacts import IDENT
 from agent.comments import apply_and_verify
 from agent.context import RunContext, StateError, artifact_hash, run_lock
 from agent.render import file_name, render
@@ -186,6 +188,19 @@ def reject(run_id: str, approver: str, note: str = "") -> dict:
     return {"status": "rejected"}
 
 
+def drop_gold(prod, output_name: str) -> dict:
+    """Lakeflow does NOT drop a dataset's table when its file leaves the pipeline: after the rollback update of
+    build_1206_190248_04802d, gold.monthly_borough_trips was still there and readable. So drop it explicitly (as
+    promoter-sp, its owner) and read back that it is gone. Core gold datasets are never dropped."""
+    if output_name in CORE_GOLD or not IDENT.fullmatch(output_name):
+        return {"table_dropped": False, "drop_error": f"refusing to drop {output_name!r}"}
+    target = f"{config.CATALOG}.{PROD_SCHEMA}.{output_name}"
+    r = prod.sql(f"DROP MATERIALIZED VIEW IF EXISTS {target}", max_rows=1, raise_on_error=False)
+    left = int(prod.scalar(f"SELECT count(*) FROM {config.CATALOG}.information_schema.tables "
+                           f"WHERE table_schema = :s AND table_name = :n", {"s": PROD_SCHEMA, "n": output_name}) or 0)
+    return {"table_dropped": left == 0, **({"drop_error": r.error[:300]} if r.error else {})}
+
+
 def rollback(run_id: str) -> dict:
     with run_lock(run_id):
         ctx = RunContext.load(run_id)
@@ -200,10 +215,11 @@ def rollback(run_id: str) -> dict:
         except Exception:
             removed = False  # promote_failed already removed it
         out: dict = {"prod_file_removed": removed}
-        if ctx.status == "promoted":  # the dataset exists: an update drops it
+        if ctx.status == "promoted":  # the dataset exists: an update detaches it from the pipeline, then drop it
             update_id = prod.start_update(config.PROD_PIPELINE_ID)
             out |= {"update_id": update_id,
                     "state": prod.wait_update(config.PROD_PIPELINE_ID, update_id, timeout_s=1500)}
+            out |= drop_gold(prod, art.output_name)
         ctx.set_status("rolled_back", **out)
         ctx.flush()
         return {"status": "rolled_back", **out}
