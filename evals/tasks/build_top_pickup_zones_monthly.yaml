@@ -1,0 +1,29 @@
+id: build_top_pickup_zones_monthly
+kind: build
+request: >-
+  Create top_pickup_zones_monthly, ranking pickup zones by trips within each month of Jan to Jun 2024: one row per
+  pickup_month (first day of the month, as a DATE) and pickup_zone, with columns pickup_month, pickup_zone,
+  trip_count and zone_rank (RANK() of trip_count within the month, 1 = busiest). Keep every zone, do not cut the
+  table to the top 10: analysts filter zone_rank <= 10 downstream.
+reference_sql: reference/build_top_pickup_zones_monthly.sql
+tolerance: 0.01
+gold_spec:
+  goal: Pickup zones ranked by monthly trip count, 2024 H1 (all zones, with rank)
+  output_name: top_pickup_zones_monthly
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_month, pickup_zone]
+  required_columns: [pickup_month, pickup_zone, trip_count, zone_rank]
+  constraints:
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: time_range, column: pickup_month, start: 2024-01-01, end: 2024-06-30}
+    - {kind: value_range, column: zone_rank, min: 1, max: null}
+    - {kind: grain_unique, columns: [pickup_month, pickup_zone]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    pickup_month: first day of the month of pickup_date, as a DATE
+    zone_rank: RANK() OVER (PARTITION BY pickup_month ORDER BY trip_count DESC)
+notes: >-
+  Reworked from "top 10 pickup zones per month". The builder contract allows only SELECT ... FROM src [GROUP BY]
+  [ORDER BY] in select_sql (no HAVING / QUALIFY / LIMIT), and a top-10 cut is not a row-level filter, so the output
+  keeps every zone with a zone_rank column (a window function in select_sql is allowed) and the top-10 cut is the
+  consumer's WHERE zone_rank <= 10. Everything stays checkable: grain, counts reconcile with src, rank >= 1.

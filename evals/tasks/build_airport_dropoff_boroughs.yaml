@@ -1,0 +1,27 @@
+id: build_airport_dropoff_boroughs
+kind: build
+request: >-
+  Create airport_dropoff_boroughs: for trips picked up at the three airports (pickup_zone 'JFK Airport',
+  'LaGuardia Airport', 'Newark Airport') in Jan to Jun 2024, one row per airport (the pickup zone name) and
+  dropoff_borough, with columns airport, dropoff_borough, trip_count, avg_fare and avg_trip_distance. Exclude trips
+  with trip_distance above 100 miles as data errors. Keep trips dropped off at Newark (dropoff_borough 'EWR').
+reference_sql: reference/build_airport_dropoff_boroughs.sql
+tolerance: 0.01
+gold_spec:
+  goal: Where airport pickups go, by dropoff borough, 2024 H1
+  output_name: airport_dropoff_boroughs
+  source_tables: [databrickslearning.silver.trips]
+  grain: [airport, dropoff_borough]
+  required_columns: [airport, dropoff_borough, trip_count, avg_fare, avg_trip_distance]
+  constraints:
+    - {kind: rows_excluded, predicate: "pickup_zone NOT IN ('JFK Airport', 'LaGuardia Airport', 'Newark Airport')"}
+    - {kind: rows_excluded, predicate: "trip_distance > 100"}
+    - {kind: rows_kept, predicate: "dropoff_borough = 'EWR'"}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: grain_unique, columns: [airport, dropoff_borough]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    airport: pickup_zone
+    avg_fare: mean of fare_amount
+    avg_trip_distance: mean of trip_distance (trips over 100 miles excluded)
+notes: Outlier policy trip_distance > 100 excluded. Uses the zone names already joined into silver.trips.

@@ -1,0 +1,27 @@
+id: build_daily_revenue_by_vendor
+kind: build
+slow: true
+request: >-
+  Create daily_revenue_by_vendor: one row per pickup_date and vendor_id for Jan to Jun 2024 with columns pickup_date,
+  vendor_id, trip_count, total_revenue (sum of total_amount) and avg_trip_distance. Exclude trips with trip_distance
+  above 100 miles as data errors; keep zero-distance trips.
+reference_sql: reference/build_daily_revenue_by_vendor.sql
+tolerance: 0.01
+gold_spec:
+  goal: Daily trips, revenue and average distance by vendor, 2024 H1
+  output_name: daily_revenue_by_vendor
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_date, vendor_id]
+  required_columns: [pickup_date, vendor_id, trip_count, total_revenue, avg_trip_distance]
+  constraints:
+    - {kind: rows_excluded, predicate: "trip_distance > 100"}
+    - {kind: rows_kept, predicate: "trip_distance = 0"}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: grain_unique, columns: [pickup_date, vendor_id]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    total_revenue: sum(total_amount)
+    avg_trip_distance: mean of trip_distance (trips over 100 miles excluded)
+notes: >-
+  Outlier policy: trip_distance > 100 excluded (silver has distances up to ~312,722 miles). Slow tier on: this sample
+  also measures the dev pipeline validate + update cost.

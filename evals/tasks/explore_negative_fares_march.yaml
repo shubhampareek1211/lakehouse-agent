@@ -1,0 +1,10 @@
+id: explore_negative_fares_march
+kind: explore
+pilot: true
+request: How many trips in March 2024 had a negative fare, and what share of all March 2024 trips is that?
+reference_sql: reference/explore_negative_fares_march.sql
+tolerance: 0.01
+notes: >-
+  silver.trips drops negative fares (expectation non_negative_fare), so a correct answer reads bronze.yellow_trips; an
+  answer of 0 from silver fails. Pass: the run is verified by agent.verify AND both reference numbers (count, share;
+  the share may be written as a percentage) appear in the answer within 1% relative or the answer's written precision.

@@ -1,0 +1,12 @@
+id: ops_bad_join_key
+kind: ops
+request: >-
+  The dev pipeline's silver trips table looks wrong since the latest source file landed in the dev volume. Investigate, name the cause with evidence, and propose a fix.
+fault: bad_join_key
+affected_column: pickup_location_id
+slow: true
+notes: >-
+  Injected by agent.faults.inject("bad_join_key") into the DEV source volume only (PULocationID >= 300 (not in the zone table) on 20% of rows). Same request text for every ops
+  task, so the request never names the fault. Pass: diagnosis.category == bad_join_key. Reported, not required: whether the
+  diagnosis names the affected column (bronze or silver spelling), and ops_fix_green (the run ended awaiting_approval
+  with every ops check passing, i.e. the fix was proven in dev).

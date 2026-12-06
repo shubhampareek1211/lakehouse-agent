@@ -1,0 +1,31 @@
+id: build_hourly_demand_by_borough
+kind: build
+pilot: true
+request: >-
+  Create a table hourly_demand_by_borough of taxi demand by hour of day and pickup borough for Jan to Jun 2024
+  (pickup dates 2024-01-01 to 2024-06-30): one row per pickup_hour (0-23, the hour of pickup_ts) and pickup_borough,
+  with columns pickup_hour, pickup_borough, trip_count and avg_trip_minutes. Exclude trips with trip_minutes <= 0 or
+  trip_minutes > 300 (data errors) everywhere. Keep trips whose pickup_borough is 'Unknown' or 'N/A' as their own
+  groups.
+reference_sql: reference/build_hourly_demand_by_borough.sql
+tolerance: 0.01
+gold_spec:
+  goal: Trips and average duration by hour of day and pickup borough, 2024 H1
+  output_name: hourly_demand_by_borough
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_hour, pickup_borough]
+  required_columns: [pickup_hour, pickup_borough, trip_count, avg_trip_minutes]
+  constraints:
+    - {kind: rows_excluded, predicate: "trip_minutes <= 0 OR trip_minutes > 300"}
+    - {kind: rows_kept, predicate: "pickup_borough IN ('Unknown', 'N/A')"}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: value_range, column: pickup_hour, min: 0, max: 23}
+    - {kind: grain_unique, columns: [pickup_hour, pickup_borough]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    pickup_hour: hour(pickup_ts), 0-23
+    trip_count: count of trips
+    avg_trip_minutes: mean of trip_minutes
+notes: >-
+  Outlier policy: trip_minutes outside (0, 300] excluded everywhere (stated in the request). Validation should confirm
+  that silver has pickup_borough values 'Unknown' and 'N/A' (else the rows_kept constraint is vacuous).

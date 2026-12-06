@@ -1,0 +1,27 @@
+id: build_monthly_payment_mix
+kind: build
+request: >-
+  Create monthly_payment_mix: one row per pickup_month (the first day of the month, as a DATE) and payment_type for
+  Jan to Jun 2024 trips, with columns pickup_month, payment_type, trip_count, total_fare (sum of fare_amount) and
+  avg_tip_amount. Include payment_type 0 trips. Apply no outlier filter.
+reference_sql: reference/build_monthly_payment_mix.sql
+tolerance: 0.01
+gold_spec:
+  goal: Monthly trips, fares and tips by payment type, 2024 H1
+  output_name: monthly_payment_mix
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_month, payment_type]
+  required_columns: [pickup_month, payment_type, trip_count, total_fare, avg_tip_amount]
+  constraints:
+    - {kind: rows_kept, predicate: "payment_type = 0"}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: time_range, column: pickup_month, start: 2024-01-01, end: 2024-06-30}
+    - {kind: grain_unique, columns: [pickup_month, payment_type]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    pickup_month: first day of the month of pickup_date, as a DATE
+    total_fare: sum(fare_amount)
+    avg_tip_amount: mean of tip_amount
+notes: >-
+  Two time ranges on purpose: pickup_date (source rows; rows_kept also applies it as a row filter) and pickup_month
+  (output grain: all six month buckets must be present).

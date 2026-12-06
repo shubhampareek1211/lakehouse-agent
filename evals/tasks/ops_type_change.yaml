@@ -1,0 +1,12 @@
+id: ops_type_change
+kind: ops
+request: >-
+  The dev pipeline's silver trips table looks wrong since the latest source file landed in the dev volume. Investigate, name the cause with evidence, and propose a fix.
+fault: type_change
+affected_column: fare_amount
+slow: true
+notes: >-
+  Injected by agent.faults.inject("type_change") into the DEV source volume only (fare_amount arrives as a string). Same request text for every ops
+  task, so the request never names the fault. Pass: diagnosis.category == type_change. Reported, not required: whether the
+  diagnosis names the affected column (bronze or silver spelling), and ops_fix_green (the run ended awaiting_approval
+  with every ops check passing, i.e. the fix was proven in dev).

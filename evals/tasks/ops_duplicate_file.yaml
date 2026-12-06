@@ -1,0 +1,12 @@
+id: ops_duplicate_file
+kind: ops
+request: >-
+  The dev pipeline's silver trips table looks wrong since the latest source file landed in the dev volume. Investigate, name the cause with evidence, and propose a fix.
+fault: duplicate_file
+affected_column: null
+slow: true
+notes: >-
+  Injected by agent.faults.inject("duplicate_file") into the DEV source volume only (the same rows again under a new file name). Same request text for every ops
+  task, so the request never names the fault. Pass: diagnosis.category == duplicate_file. Reported, not required: whether the
+  diagnosis names the affected column (bronze or silver spelling), and ops_fix_green (the run ended awaiting_approval
+  with every ops check passing, i.e. the fix was proven in dev).

@@ -1,0 +1,31 @@
+id: build_airport_daily_pickups
+kind: build
+pilot: true
+request: >-
+  Create a daily table of airport pickups (JFK, LGA, EWR) for Jan to Jun 2024 named airport_daily_pickups, with
+  columns pickup_date, airport (the pickup zone name, e.g. 'JFK Airport'), trip_count, median_fare and avg_tip_pct
+  (average over trips of tip_amount / fare_amount * 100). Keep trips with null passenger_count. Exclude fares <= 0.
+  Apply no other outlier filter. Use snake_case column names.
+reference_sql: reference/build_airport_daily_pickups.sql
+tolerance: 0.01
+slow: false
+gold_spec:
+  goal: Daily airport pickups (JFK, LaGuardia, Newark) for 2024 H1 with trip count, median fare and average tip %
+  output_name: airport_daily_pickups
+  source_tables: [databrickslearning.silver.trips]
+  grain: [pickup_date, airport]
+  required_columns: [pickup_date, airport, trip_count, median_fare, avg_tip_pct]
+  constraints:
+    - {kind: rows_excluded, predicate: "fare_amount <= 0"}
+    - {kind: rows_excluded, predicate: "pickup_zone NOT IN ('JFK Airport', 'LaGuardia Airport', 'Newark Airport')"}
+    - {kind: nulls_kept, column: passenger_count}
+    - {kind: time_range, column: pickup_date, start: 2024-01-01, end: 2024-06-30}
+    - {kind: grain_unique, columns: [pickup_date, airport]}
+    - {kind: naming, convention: snake_case}
+  definitions:
+    airport: pickup_zone (one of 'JFK Airport', 'LaGuardia Airport', 'Newark Airport')
+    trip_count: count of trips
+    median_fare: median(fare_amount)
+    avg_tip_pct: mean over trips of tip_amount / fare_amount * 100
+notes: >-
+  The demo task. Outlier policy: only fare_amount <= 0 is excluded (the request says no other outlier filter).
