@@ -111,15 +111,17 @@ def make_fault(table: pa.Table, fault_type: str, seed: int = 0) -> tuple[pa.Tabl
 
 
 def read_rows(data: bytes, rows: int, seed: int) -> pa.Table:
-    """Read leading row groups until there are enough rows, then sample (keeps memory well below the full file)."""
+    """Stream leading record batches until there are 2x `rows`, then sample. Batches rather than row groups: a TLC
+    file can be one ~3M-row group, which decoded whole would not fit comfortably in a 1 GiB Cloud Run instance."""
     pf = pq.ParquetFile(io.BytesIO(data))
-    groups, n = [], 0
-    for g in range(pf.num_row_groups):
-        groups.append(g)
-        n += pf.metadata.row_group(g).num_rows
+    batches, n = [], 0
+    for b in pf.iter_batches(batch_size=65_536):
+        batches.append(b)
+        n += b.num_rows
         if n >= rows * 2:
             break
-    return sample(pf.read_row_groups(groups), rows, seed)
+    table = pa.Table.from_batches(batches, schema=pf.schema_arrow) if batches else pf.schema_arrow.empty_table()
+    return sample(table, rows, seed)
 
 
 def to_parquet(table: pa.Table) -> bytes:
