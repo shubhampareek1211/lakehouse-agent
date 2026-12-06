@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ class FakeDB:
         self.governance: list[dict] = []
         self.files: dict[str, str] = {}
         self.gold: set[str] = set()
+        self.comments: dict[str, dict[str, str]] = {}
         self.update_state = "COMPLETED"
         self.updates: list[dict] = []
         self.fail_insert_once: str | None = None
@@ -80,7 +82,13 @@ class FakeDB:
         if "information_schema.tables" in st:
             return R([[1 if params["n"] in self.gold else 0]])
         if st.startswith("ALTER MATERIALIZED VIEW"):
+            m = re.match(r"ALTER MATERIALIZED VIEW (\S+) ALTER COLUMN (\w+) COMMENT '(.*)'$", st, re.S)
+            if m:
+                self.comments.setdefault(m.group(1), {})[m.group(2)] = m.group(3).replace("\\'", "'")
             return R([])
+        if st.startswith("DESCRIBE TABLE"):
+            cols = self.comments.get(st.split()[-1], {})
+            return R([[c, "string", t] for c, t in cols.items()])
         if st.startswith("SELECT count(*) FROM"):
             return R([[42]])
         raise AssertionError(f"unexpected SQL in test: {st[:120]}")

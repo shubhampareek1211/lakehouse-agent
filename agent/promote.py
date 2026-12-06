@@ -5,7 +5,7 @@ approve(run_id, artifact_hash, approver):
     the run reached awaiting_approval AND the hash of the artifacts promote is about to ship; the exact prod file
     text must pass the pipeline guard; the name must not collide with anything in gold. Only then the approval row
     is written and the run moves to 'promoting' (a second approve sees 'promoting' and is a no-op).
-    Then: write gold.<name> into the prod analyst folder -> prod update refreshing just that dataset -> UC tags ->
+    Then: write gold.<name> into the prod analyst folder -> prod update refreshing just that dataset -> UC tags -> column comments ->
     'promoted'. Any failure removes the prod file again and ends in 'promote_failed'.
 reject(run_id):   only from awaiting_approval; append 'rejected'.
 rollback(run_id): from promoted or promote_failed: delete the prod file, update prod (the dataset is dropped).
@@ -19,6 +19,7 @@ import json
 
 import config
 from agent import guards
+from agent.comments import apply_and_verify
 from agent.context import RunContext, StateError, artifact_hash, run_lock
 from agent.render import file_name, render
 from mcp_server.databricks_client import client
@@ -155,6 +156,9 @@ def _promote(ctx: RunContext, art, text: str, approved_hash: str) -> dict:
         if pairs:
             r = prod.sql(f"ALTER MATERIALIZED VIEW {target} SET TAGS ({pairs})", raise_on_error=False, max_rows=1)
             result["tags"] = "applied" if r.error is None else f"not applied: {r.error[:200]}"
+    if art.column_comments:
+        ok, details = apply_and_verify(prod, target, art)
+        result["column_comments"] = details if ok else f"NOT fully applied: {details}"
     try:
         result["rows"] = int(prod.scalar(f"SELECT count(*) FROM {target}") or 0)
     except Exception as e:

@@ -2,7 +2,7 @@
 
 Order: uses_source_cte -> sources_are_prod -> guard -> sql_compiles -> materializes -> output_not_empty ->
 docs_columns_exist -> expectation_* -> schema_matches_spec -> constraint_* -> row_count_reconciles ->
-grain_is_unique -> docs_coverage. Stops early if the query's shape is wrong or it can't run.
+grain_is_unique -> output_profile, source_value_tails (informational) -> docs_coverage. Stops early if the query's shape is wrong or it can't run.
 `runner` is the DatabricksClient in production and a DuckDB adapter in the offline tests.
 
 The contract that makes source-row constraints meaningful: every filter lives in source_cte (row level, over prod
@@ -16,6 +16,7 @@ from sqlglot import exp
 
 import config
 from agent.artifacts import BuildArtifacts, CheckResult
+from agent.checker import plausibility
 from agent.checker.constraints import Runner, _cols, _one, grain_unique, safe_expr, spec_checks, UnsafeFragment
 from agent.guards import check_sql, is_prod_table
 from agent.spec import RequestSpec
@@ -171,6 +172,10 @@ def run_fast(runner: Runner, art: BuildArtifacts, spec: RequestSpec, run_id: str
 
     if spec.grain:
         results.append(grain_unique(runner, scratch, spec.grain))
+
+    # Informational (always pass): plausibility evidence for the critic and the approver.
+    results.append(plausibility.output_profile(runner, scratch, out_cols, spec.grain))
+    results.append(plausibility.source_value_tails(runner, art))
 
     undocumented = [c for c in out_cols if not art.column_comments.get(c, "").strip()]
     results.append(CheckResult(name="docs_coverage", passed=bool(art.table_comment.strip()) and not undocumented,

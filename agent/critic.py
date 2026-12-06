@@ -1,7 +1,8 @@
 """Critic (brief §6): DeepSeek on Vertex, a different model family from the Gemini builder.
 
 Sees ONLY the verbatim request, the confirmed spec, the final artifacts and the checker results; never the
-builder's reasoning. Judges what code cannot: intent match, sensible definitions, naming, documentation.
+builder's reasoning. Judges what code cannot: intent match, sensible definitions, naming, documentation, and whether the
+values are plausible (from the output_profile and source_value_tails evidence the fast checker computes).
 Only `high` issues send work back to the builder.
 """
 import json
@@ -39,9 +40,17 @@ those. Judge only what code cannot:
 2. Correctness traps: double counting from joins, averages of ratios vs ratios of sums when it matters, wrong
    date boundaries, silent filtering.
 3. Naming and documentation: clear column names; comments a new analyst could trust.
+4. Plausibility: read output_profile (min / median / max of every numeric output column, with the grain values
+   where they occur) and source_value_tails in CHECK RESULTS. If values are implausible for what a column claims
+   (e.g. a taxi fare of $0.36 per mile, a share above 100%, a 20-hour average trip), usually because a few extreme
+   source rows dominate a sum, that is a "high" issue: the analyst would get a misleading table. Suggest excluding
+   those rows in source_cte with an explicit bound (e.g. trip_distance <= 100) and stating it in table_comment,
+   unless the spec already handles them. A check marked VACUOUS proves nothing: if it was meant to protect a
+   requirement, judge that requirement yourself.
 Ground rules:
-- The spec's `definitions` were CONFIRMED BY THE ANALYST. If the SQL follows them, the definition is correct by
-  decision: never raise an issue asking for a different definition (mention alternatives as "low" at most).
+- The spec's `definitions` were CONFIRMED BY THE ANALYST. If the SQL follows them, the formula is correct by
+  decision: never raise an issue asking for a different formula (mention alternatives as "low" at most). The
+  definitions do not require keeping rows that are clearly data errors (item 4).
 - Facts in CHECK RESULTS are verified by code (e.g. nulls kept, rows excluded, grain unique): never contradict them.
 - Stay consistent with your earlier reviews of this run (below): do not reverse a fix you asked for.
 Severity: "high" = the analyst would get a wrong or misleading table (must be fixed); "medium" = worth fixing but
@@ -69,13 +78,18 @@ Reply with JSON only:
               "suggested_fix": "<how to fix it>"}}]}}"""
 
 
+def _detail_limit(name: str) -> int:
+    return 2500 if name in ("output_profile", "source_value_tails") else 300
+
+
 async def review(ctx: RunContext, spec: RequestSpec, art: BuildArtifacts, checks: list[CheckResult]) -> CriticVerdict:
     prompt = PROMPT.format(
         request=ctx.request, spec=spec.model_dump_json(indent=1),
         artifacts=json.dumps({"full_query": art.full_query(), "expectations": [e.model_dump() for e in art.expectations],
                               "table_comment": art.table_comment, "column_comments": art.column_comments,
                               "notes": art.notes}, indent=1),
-        checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:200]})" for c in checks),
+        checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:_detail_limit(c.name)]})"
+                         for c in checks),
         earlier=json.dumps([{"round": r, "verdict": v.get("verdict"), "issues": v.get("issues")}
                             for r, v in sorted(ctx.verdicts.items())], indent=1) or "none")
     await ctx.event("stage", {"stage": "critic", "text": "Critic reviewing (DeepSeek)"})

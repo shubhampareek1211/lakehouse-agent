@@ -146,9 +146,11 @@ def _nulls_kept(runner: Runner, art: BuildArtifacts, spec: RequestSpec, column: 
     except RuntimeError:
         nulls = "?"
     ok = if_null >= actual
+    vacuous = (f" (VACUOUS: {col} has no NULLs in src, so this constraint cannot fail and proves nothing; if the "
+               f"request meant placeholder values such as 'Unknown', the spec needs rows_kept)") if nulls == "0" else ""
     return CheckResult(name=name, passed=ok, evidence_sql=sql,
                        details=(f"src keeps {actual:,} rows ({nulls} with {col} NULL); with {col} NULL on every "
-                                f"source row it would keep {if_null:,}"
+                                f"source row it would keep {if_null:,}{vacuous}"
                                 + ("" if ok else f": source_cte drops rows because {col} is NULL. Remove any filter "
                                                  f"on {col} (incl. comparisons, which are false for NULL).")))
 

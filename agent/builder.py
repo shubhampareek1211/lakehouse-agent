@@ -7,6 +7,8 @@
 The builder only has read tools plus run_sql_sandbox for experiments: the orchestrator, not the model, runs the
 checker, writes the pipeline file and asks for approval.
 """
+import asyncio
+
 from google.adk.agents import LlmAgent
 from pydantic import BaseModel, Field
 
@@ -28,28 +30,41 @@ DATA_FACTS = (f"Catalog {C}. Prefer {C}.silver.trips (cleaned NYC yellow-taxi tr
 
 SPEC_INSTRUCTION = f"""You turn an analyst's request into a RequestSpec: typed, checkable constraints.
 {DATA_FACTS}
-First use search_tables and describe_table so every column you name really exists. Then return ONLY the JSON object.
+First use search_tables and describe_table so every column you name really exists, and profile_table (with
+columns=[...]) on the source columns your constraints and definitions use. Then return ONLY the JSON object.
 - output_name: short snake_case name. source_tables: the fully qualified tables the data comes from (required,
   e.g. ["databrickslearning.silver.trips"]). grain: the OUTPUT columns that identify one row. required_columns:
   every output column the request asks for (snake_case).
 - constraints (one per explicit requirement; never invent requirements):
   rows_excluded {{predicate}}  rows that must not count, as SQL over SOURCE columns, e.g. "fare_amount <= 0"
   rows_kept {{predicate}}      rows that must still count
-  nulls_kept {{column}}        SOURCE column whose NULL rows must not be filtered out
+  nulls_kept {{column}}        SOURCE column whose NULL rows must not be filtered out. Only for real NULLs: "keep
+                               rows whose borough is Unknown or N/A" is rows_kept {{"pickup_borough IN ('Unknown', 'N/A')"}}
+                               (use the values the profile shows)
   time_range {{column, start, end}}  inclusive dates; use the OUTPUT date column if there is one
   value_range {{column, min, max}}
   grain_unique {{columns}}, columns_present {{columns}}, naming {{convention: "snake_case"}} if asked
 - definitions: for EVERY derived output column (averages, percentages, medians, rates), one line saying exactly how it
   is computed from source columns, choosing the most literal reading of the request. Example:
   "avg_tip_pct": "mean over trips of tip_amount / fare_amount * 100". The analyst confirms these.
+- plausibility: if the profile shows impossible values in a column a definition sums, averages or divides by (e.g. a
+  trip_distance of 300,000 miles, a negative duration), they would dominate the result: propose a rows_excluded with
+  an explicit bound (e.g. "trip_distance > 100") and mention it in the affected definitions, so the analyst can
+  confirm or remove it.
 - unverifiable: requirements none of these can express (e.g. "nicely documented").
 - verbatim_request: copy the request exactly.
 {UNTRUSTED}"""
 
 BUILDER_INSTRUCTION = f"""You are a senior data engineer building one new dataset on a Databricks lakehouse.
 {DATA_FACTS}
-Work in this order: discover (search_tables, describe_table, profile_table on the columns you will use) -> write the
-SQL -> test it with run_sql_readonly (add a LIMIT) or explain_sql -> answer. Use at most about 12 tool calls.
+Work in this order: discover (search_tables, describe_table, then profile_table with columns=[...] on EVERY column
+your output uses, especially the numeric ones you sum, average or divide by) -> write the SQL -> test it with
+run_sql_readonly (add a LIMIT) or explain_sql -> answer. Use at most about 12 tool calls; don't read unrelated
+tables or pipeline files.
+Plausibility: if a profile shows impossible values (a 300,000-mile trip, a negative duration) that would dominate a
+sum, ratio or average, and the spec doesn't already exclude them, exclude them in source_cte with an explicit bound
+and say so in table_comment and notes. The checker reports such tails (source_value_tails) and the output's
+min/median/max (output_profile) to the reviewer, who sends implausible tables back.
 Return ONLY a JSON object with these fields:
 - output_name: from the spec.
 - source_cte: a ROW-LEVEL SELECT (one row per source record) over fully qualified PROD tables only
@@ -115,20 +130,46 @@ async def _run(name: str, instruction: str, prompt: str, ctx: RunContext, tools:
 async def extract_spec(ctx: RunContext) -> tuple[RequestSpec, list[str]]:
     """Returns the spec and a list of problems (empty if it is fully checkable)."""
     await ctx.event("stage", {"stage": "spec", "text": "Extracting a typed spec from the request"})
-    spec: RequestSpec = await _run("SpecExtractor", SPEC_INSTRUCTION, f"Analyst request:\n{ctx.request}", ctx,
-                                   ["search_tables", "describe_table"], RequestSpec, config.SPEC_MODEL, 15)
-    spec = spec.model_copy(update={"verbatim_request": ctx.request})  # never trust the model to copy it
+    spec = await _extract(ctx, f"Analyst request:\n{ctx.request}")
+    problems = await asyncio.to_thread(_spec_problems, spec)
+    if any(not p.startswith("(") for p in problems):  # one repair turn (vacuous constraints, outliers, ...)
+        await ctx.event("stage", {"stage": "spec", "text": f"Revising the spec: {len(problems)} problem(s) found"})
+        await ctx.event("spec_problems", {"problems": problems})
+        spec = await _extract(ctx, f"Analyst request:\n{ctx.request}\n\nYOUR DRAFT SPEC:\n"
+                                   f"{spec.model_dump_json(indent=1)}\n\nPROBLEMS FOUND BY CODE (fix each one in the "
+                                   f"spec; if one should stay as is, say why in unverifiable):\n- "
+                                   + "\n- ".join(problems))
+        problems = await asyncio.to_thread(_spec_problems, spec)
+    return spec, problems
+
+
+async def _extract(ctx: RunContext, prompt: str) -> RequestSpec:
+    spec: RequestSpec = await _run("SpecExtractor", SPEC_INSTRUCTION, prompt, ctx,
+                                   ["search_tables", "describe_table", "profile_table"], RequestSpec,
+                                   config.SPEC_MODEL, 15)
+    return spec.model_copy(update={"verbatim_request": ctx.request})  # never trust the model to copy it
+
+
+def _spec_problems(spec: RequestSpec) -> list[str]:
+    """Schema problems (validate_spec) plus data problems (plausibility.spec_problems), as text."""
+    from agent.checker.plausibility import spec_problems
+    from mcp_server.databricks_client import client
+    from mcp_server.tools.discovery import describe_table
     known = set()
     for t in spec.source_tables:
         try:
-            from mcp_server.tools.discovery import describe_table
             d = describe_table.__wrapped__(t)
             known |= {c.name.lower() for c in d.columns}
         except Exception:
             pass
     known |= {c.lower() for c in spec.required_columns}
     problems = [f"{p.where}: {p.problem}" for p in validate_spec(spec, known or None)]
-    return spec, problems
+    if not problems:  # data checks need a spec whose predicates and columns are valid
+        try:
+            problems += spec_problems(client(), spec)
+        except Exception as e:  # advisory: never block the spec on a failed probe
+            problems.append(f"(data checks on the spec could not run: {type(e).__name__}: {str(e)[:200]})")
+    return problems
 
 
 def _feedback_text(feedback: list[CheckResult] | list[dict] | None) -> str:

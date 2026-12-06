@@ -1,7 +1,8 @@
 """Slow tier of the checker: once per run, after the fast tier is green and the critic approves.
 
 render -> guard (check_pipeline_file) -> write into the DEV pipeline's analyst folder -> validate-only update ->
-update that refreshes only this dataset -> expectation results from the event log. Uses the same guarded MCP tool
+update that refreshes only this dataset -> column comments set and read back -> expectation results from
+the event log. Uses the same guarded MCP tool
 functions the agent has, so the orchestrator cannot do anything the agent couldn't.
 
 There is one dev pipeline, and a validate covers every file in it, so:
@@ -15,6 +16,7 @@ import threading
 import time
 
 from agent.artifacts import BuildArtifacts, CheckResult
+from agent.comments import apply_and_verify
 from agent.render import file_name, render
 from mcp_server.databricks_client import client
 from mcp_server.tools import pipelines as pt
@@ -72,6 +74,10 @@ def _run_locked(art: BuildArtifacts, run_id: str, request: str) -> list[CheckRes
     out.append(CheckResult(name="pipeline_update_succeeds", tier="slow", passed=state == "COMPLETED",
                            details=f"update {update_id}: {state}; rows written: {summary.rows_written}"
                                    + (f"; errors: {' | '.join(summary.errors)[:1200]}" if summary.errors else "")))
+    if state == "COMPLETED" and art.column_comments:
+        # Lakeflow ignores comments in the column list: set them and verify on the real table (see agent/comments.py)
+        ok, details = apply_and_verify(client(), f"{config.SANDBOX}.{art.output_name}", art)
+        out.append(CheckResult(name="column_comments_applied", tier="slow", passed=ok, details=details))
     for e in summary.expectations:
         out.append(CheckResult(name=f"pipeline_expectation_{e.name}", tier="slow", passed=e.failed_pct <= 5.0,
                                details=f"{e.dataset}: {e.failed:,} failed of {e.passed + e.failed:,} "
