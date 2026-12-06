@@ -8,8 +8,8 @@ Base commit: `0d7998f`. Demo: Thu 12/10.
 | ID | Task | Owner | Status |
 |----|------|-------|--------|
 | T1 | Cleanup: reject `build_1206_211304_22d696`, push commits, fill `config/prices.yaml` | human + orchestrator | waiting on human |
-| T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | assigned |
-| T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | assigned |
+| T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | reported (`1c8cf2d`); finishing 2 contract requests from evals |
+| T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | done, merged `1abdd99`; references validated live |
 | T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | done, merged `01ba169` |
 | T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | after T2-T4 |
 
@@ -172,3 +172,10 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
 - 12/6 18:0x: T4 done (branch `aa9fdf4`): reviewed (only owned files; secrets only via pipes), merged as `01ba169`,
   274 tests pass. Worktree base check: all three branches sit on `37d458c` (the tool started them at origin/main
   `e6ed10f`; each agent fast-forwarded before changing anything). Added `.claude/` to .gitignore.
+- 12/6: T3 done (`84e635f`), reviewed (only owned files; validator is guarded read-only), merged as `1abdd99`;
+  351 passed, 1 skipped. Live read-only validation: 11/11 reference queries OK; every gold-spec data fact
+  non-vacuous (Unknown/N/A, NULL passenger_count 1.9M, payment_type 0, zero distances, EWR dropoffs; silver has
+  0 negative fares; vendor_notes planted). Relayed evals' contract requests (add_checks per round, fault_type in
+  inject's result) to ops. Default deploy settings: project phonic-weaver-475017-n1, CPU always on (`51bc007`).
+- Integration TODO (orchestrator, from reports): mcp_server/tools/common.py: never cache blocked/ok=False tool
+  results, log guard_blocked on a cached blocked hit, cache TTL; memory.record_finding(run_id=...) override.
