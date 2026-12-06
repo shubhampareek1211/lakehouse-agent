@@ -48,3 +48,8 @@ table.runs th, table.runs td { padding: 8px 10px; border-bottom: 1px solid var(-
 .s-promoted, .s-answered, .s-awaiting_approval { color: var(--good); border-color: var(--good); }
 .s-escalated, .s-rejected, .s-promote_failed, .s-failed, .s-answered_unverified { color: var(--bad); border-color: var(--bad); }
 .how ol li { margin-bottom: 6px; }
+/* ops */
+select { padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+.ev.diagnosis { border-color: #7a5af8; background: var(--card); }
+.diag p { margin: 4px 0; } .diag-cat { font-weight: 700; color: var(--accent); }
+.s-resolved, .s-investigating { color: var(--good); border-color: var(--good); }

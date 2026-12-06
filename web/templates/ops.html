@@ -1,6 +1,42 @@
 {% extends "base.html" %}
 {% block title %}Ops &middot; Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>Ops</h1>
-<div class="panel"><p>Pipeline health, fault injection and incident runs arrive with the Ops milestone.</p></div>
+<h1>Ops: incidents in the dev pipeline</h1>
+<div class="panel">
+  <h2>1 &middot; Break something (dev only)</h2>
+  <p class="muted">Lands a damaged copy of a real January 2024 TLC file in the <b>dev</b> source volume and starts a dev
+    pipeline update, as a scheduled load would. Prod is never touched. Inject and reset start billable dev pipeline
+    updates, so they need the approval passcode. Reset removes every injected file and fully refreshes dev.</p>
+  <div class="row">
+    <select id="faultType">
+      {% for f in fault_types %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
+    </select>
+    <input id="opsPasscode" type="password" placeholder="Approval passcode">
+    <button id="injectBtn">Inject fault</button>
+    <button id="resetBtn" class="secondary">Reset dev data</button>
+  </div>
+  <div id="opsOut"></div>
+</div>
+<div class="panel">
+  <h2>Dev pipeline</h2>
+  <div id="opsStatus" class="muted">Loading&hellip;</div>
+  <div class="row"><button id="refreshBtn" class="secondary">Refresh</button></div>
+</div>
+<div class="panel">
+  <h2>2 &middot; Investigate</h2>
+  <p class="muted">The agent reads the dev pipeline's status, event log and tables, names the fault with evidence and
+    proposes a patch to the dev silver file. Code checks the diagnosis against its own measurements, runs the patch in
+    dev and measures the symptom; then you approve or reject on the run page.</p>
+  <textarea id="opsReq" rows="2">{{ ops_request }}</textarea>
+  <div class="row">
+    <input id="passcode" type="password" placeholder="Passcode for live runs">
+    <label><input id="critic" type="checkbox" checked> use critic</label>
+    <button id="investigateBtn">Investigate</button>
+  </div>
+</div>
+<div id="runPanel" class="panel hidden">
+  <h2>Run <a id="runLink"></a></h2>
+  <div id="timeline" class="timeline"></div>
+</div>
 {% endblock %}
+{% block scripts %}<script>initOps();</script>{% endblock %}

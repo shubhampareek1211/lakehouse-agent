@@ -11,6 +11,13 @@ reject(run_id):   only from awaiting_approval; append 'rejected'.
 rollback(run_id): from promoted or promote_failed: delete the prod file, update prod, then DROP the gold table
                   (Lakeflow leaves it behind) and read back that it is gone.
 
+approve_ops(run_id, hash, approver) / reject_ops(run_id, approver):
+    the ops path. Nothing reaches prod: the fault was injected into dev data, and the fix already runs in dev. Approve
+    checks the same hash binding (the diagnosis + dev patch the approver saw, re-hashed from the stored 'ops'
+    artifacts row), records the governance decision, remembers the incident with record_finding and ends 'resolved'.
+    Reject records the decision and puts the baseline dev silver file back if the run's patch is still there. A prod
+    patch would be a later, separately approved step.
+
 Trust split: decisions live in <catalog>.governance.approvals, which only promoter-sp can write (agent-sp can read).
 Run state and artifacts live in agent_ops, which agent-sp can write, so they are UNTRUSTED here: promote recomputes
 the hash of the artifacts it is about to ship and requires it to equal the artifact_hash in the trusted approval.
@@ -223,3 +230,78 @@ def rollback(run_id: str) -> dict:
         ctx.set_status("rolled_back", **out)
         ctx.flush()
         return {"status": "rolled_back", **out}
+
+
+# ------------------------------------------------------------------------------------------------- ops
+def _ops_artifact(run_id: str) -> dict | None:
+    """The latest diagnosis + patch the ops run stored (agent_ops: untrusted, so it is re-hashed, not believed)."""
+    r = client().sql(f"SELECT payload FROM {config.AGENT_OPS}.artifacts WHERE run_id = :r AND kind = 'ops' "
+                     f"ORDER BY seq DESC LIMIT 1", {"r": run_id}, max_rows=1)
+    return json.loads(r.rows[0][0]) if r.rows else None
+
+
+def approve_ops(run_id: str, sent_hash: str, approver: str, note: str = "") -> dict:
+    """Approve an ops diagnosis and its dev fix. Idempotent: an already resolved run returns its state."""
+    from agent.ops import RESOLUTION, ops_hash
+    with run_lock(run_id):
+        ctx = RunContext.load(run_id)
+        if ctx.mode != "ops":
+            raise PromotionRefused(f"run {run_id} is a {ctx.mode} run; use the build approval")
+        if ctx.status == "resolved":
+            return {"status": "resolved", "already_decided": True, **(ctx.result.get("ops_decision") or {})}
+        if ctx.status != "awaiting_approval":
+            raise PromotionRefused(f"run {run_id} is '{ctx.status}', not awaiting approval")
+        stored = ctx.result.get("artifact_hash")
+        if not stored:
+            raise PromotionRefused("run has no diagnosis fingerprint to approve")
+        if not sent_hash:
+            raise PromotionRefused("the approval did not include the diagnosis fingerprint: the page is out of date. "
+                                   "Hard-reload the run page (Cmd+Shift+R) and approve again")
+        art = _ops_artifact(run_id)
+        diag, patch = ctx.result.get("diagnosis"), ctx.result.get("patch")
+        actual = ops_hash(run_id, art["diagnosis"], art.get("patch")) if art else None
+        if sent_hash != stored or actual != stored or ops_hash(run_id, diag, patch) != stored:
+            raise PromotionRefused("the diagnosis or patch changed since it was shown for approval (hash mismatch); "
+                                   "reload the run page")
+        record_decision(run_id, "approve", approver, stored, note)
+        result: dict = {"resolution": RESOLUTION, "artifact_hash": stored, "approver": approver[:100]}
+        try:
+            result["finding_id"] = _record_ops_finding(run_id, diag, patch)
+        except Exception as e:  # the decision stands; the memory entry is best effort
+            result["finding_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        ctx.result = {**ctx.result, "ops_decision": result}
+        ctx.set_status("resolved", **result)
+        ctx.flush()
+    return {"status": "resolved", **result}
+
+
+def _record_ops_finding(run_id: str, diag: dict, patch: str | None) -> str:
+    """Memory for future investigations (search_past_findings). The run id goes in the summary: record_finding
+    reads it from the MCP request headers, which a direct call does not have."""
+    from mcp_server.tools.memory import record_finding
+    f = record_finding.__wrapped__(
+        category=diag.get("category") or "other",
+        summary=f"[{run_id}] {diag.get('category')} on {diag.get('affected_column') or 'the table'}: "
+                f"{diag.get('evidence', '')}"[:500],
+        root_cause=diag.get("root_cause", ""),
+        fix=diag.get("fix_summary", "") + (" (dev silver/trips.sql patched and approved; prod unaffected)"
+                                           if patch else ""),
+        tables=[f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips"])
+    return f.finding_id
+
+
+def reject_ops(run_id: str, approver: str, note: str = "") -> dict:
+    """Reject an ops diagnosis; undo its dev patch if nothing replaced it since."""
+    from agent.checker.ops_checks import restore_if_current
+    with run_lock(run_id):
+        ctx = RunContext.load(run_id)
+        if ctx.mode != "ops":
+            raise StateError(run_id, ctx.status, "rejected")
+        if ctx.status == "rejected":
+            return {"status": "rejected", "already_decided": True}
+        if ctx.status != "awaiting_approval":
+            raise StateError(run_id, ctx.status, "rejected")
+        record_decision(run_id, "reject", approver, ctx.result.get("artifact_hash"), note)
+        ctx.set_status("rejected", approver=approver[:100])
+        ctx.flush()
+    return {"status": "rejected", "dev_silver": restore_if_current(ctx.result.get("patch"))}

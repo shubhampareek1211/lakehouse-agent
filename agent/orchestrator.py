@@ -3,6 +3,8 @@
 BUILD:   spec (confirmed by the human) -> [builder -> fast checker -> critic] x <= 3 rounds -> slow checker
          -> awaiting_approval -> (human) -> promote
 EXPLORE: explorer -> re-run its evidence SQL through the guard -> answer with the numbers verified
+OPS:     [investigator -> ops prechecks (category vs code's bronze measurements, patch guard) -> critic -> patch
+         applied in dev + silver symptom checks] x <= 3 rounds -> awaiting_approval -> (human) -> resolved in dev
 
 Every limit is enforced here: MAX_ROUNDS builder rounds (checker or critic failures each cost a round), a token
 budget and a deadline on active time, checked before every phase; each LLM phase also gets the remaining time as
@@ -12,9 +14,9 @@ import asyncio
 import json
 
 import config
-from agent import builder, critic
+from agent import builder, critic, ops
 from agent.artifacts import CheckResult
-from agent.checker import fast, slow
+from agent.checker import fast, ops_checks, slow
 from agent.context import TRANSITIONS, Emit, RunContext, StateError, artifact_hash, transition
 from agent.llm import span, trace_url
 from agent.spec import RequestSpec
@@ -161,10 +163,10 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
     return await _escalate(ctx, f"still failing after {config.MAX_ROUNDS} rounds")
 
 
-async def _escalate(ctx: RunContext, why: str) -> RunContext:
+async def _escalate(ctx: RunContext, why: str, extra: dict | None = None) -> RunContext:
     last = ctx.checks.get(ctx.round, [])
     ctx.result = {"escalation": why, "failing_checks": [c.model_dump() for c in last if not c.passed],
-                  "critic": ctx.verdicts.get(ctx.round), "trace_url": trace_url(ctx.trace_id)}
+                  "critic": ctx.verdicts.get(ctx.round), "trace_url": trace_url(ctx.trace_id), **(extra or {})}
     ctx.set_status("escalated", reason=why)
     await ctx.event("done", {"status": "escalated", "reason": why, "summary": ctx.summary()})
     await asyncio.to_thread(ctx.flush)
@@ -228,6 +230,132 @@ def _verify_answer(ans: builder.Answer, question: str = "") -> tuple[bool, str]:
     if missing:
         return False, f"not found in the evidence result: {missing} (matched: {found})"
     return True, f"all {len(claims)} numbers reproduced by the evidence SQL: " + "; ".join(found)
+
+
+# ------------------------------------------------------------------------------------------------- ops
+async def run_ops(request: str | None = None, emit: Emit = None, use_critic: bool = True,
+                  run_slow_tier: bool = True) -> RunContext:
+    """Investigate the dev pipeline, name the fault with evidence, fix it in dev, and wait for a human.
+
+    Same loop shape and limits as a build. Ends in awaiting_approval, escalated or failed; ctx.result["diagnosis"]
+    holds the latest diagnosis in every case (contract in PLAN_M3.md). Without the slow tier the patch is guarded
+    and reviewed but not applied, and the result says so (verified_in_dev: false)."""
+    ctx = RunContext.new("ops", (request or "").strip()[:2000] or ops.DEFAULT_REQUEST, emit=emit)
+    await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    try:
+        await ctx.event("run", {"run_id": ctx.run_id, "mode": "ops"})
+        ctx.set_status("investigating")
+        await asyncio.to_thread(ctx.flush)
+        return await _ops_loop(ctx, use_critic, run_slow_tier)
+    except BaseException as e:  # includes cancellation: never leave a run in 'investigating'
+        await _fail(ctx, e)
+        raise
+
+
+def _ops_extra(diag: "ops.Diagnosis | None") -> dict:
+    return {"diagnosis": diag.public(), "patch": diag.fix} if diag else {"diagnosis": None}
+
+
+def _dev_silver_text() -> tuple[str, str | None]:
+    """The dev silver file the investigator starts from (and the base of the patch diff), plus a warning."""
+    try:
+        return ops_checks.read_dev_silver(), None
+    except Exception as e:
+        from agent.faults import BASELINE_SILVER
+        return BASELINE_SILVER.read_text(), f"could not read the dev silver file ({type(e).__name__}); using the repo copy"
+
+
+def _wait_dev_idle() -> str | None:
+    try:
+        return slow.wait_idle(config.DEV_PIPELINE_ID)
+    except Exception as e:
+        return f"dev pipeline state unknown: {type(e).__name__}: {str(e)[:200]}"
+
+
+async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> RunContext:
+    feedback: list | None = None
+    diag: ops.Diagnosis | None = None
+    symptoms = None  # bronze measurements: the slow tier never changes bronze's fault rows, so measure once
+    with span("run_ops", "CHAIN", {"run_id": ctx.run_id, "request": ctx.request}) as root:
+        ctx.trace_id = getattr(root, "trace_id", None)
+        # An update started by the fault injection must finish first, or the fault is not in the tables yet.
+        await ctx.event("stage", {"stage": "pipeline", "text": "Waiting for the dev pipeline to be idle"})
+        busy, why = await _phase(ctx, "waiting for the dev pipeline", asyncio.to_thread(_wait_dev_idle))
+        if why:
+            return await _escalate(ctx, why, _ops_extra(diag))
+        if busy:
+            await ctx.event("warn", {"text": busy})
+        silver_text, warn = await asyncio.to_thread(_dev_silver_text)
+        if warn:
+            await ctx.event("warn", {"text": warn})
+        for round_no in range(1, config.MAX_ROUNDS + 1):
+            ctx.round = round_no
+            # 1. Investigator (Gemini, read-only tools via our MCP server)
+            new_diag, why = await _phase(ctx, "investigator", ops.investigate(ctx, feedback, diag, silver_text))
+            if why:
+                return await _escalate(ctx, why, _ops_extra(diag))
+            diag = new_diag
+            ops.record_diagnosis(ctx, diag)
+            ctx.result = {**ctx.result, **_ops_extra(diag)}
+            await ctx.event("diagnosis", {"diagnosis": diag.public(), "notes": diag.notes,
+                                          "diff": ops.patch_diff(silver_text, diag.fix)})
+
+            # 2. Ops prechecks (code, no LLM): ground truth untouched, category vs bronze, patch guarded
+            calls = [e for e in ctx._events if e["kind"] == "tool_call"]  # this round's (earlier ones are flushed)
+            with span(f"ops_precheck_r{ctx.round}", "TOOL"):
+                res, why = await _phase(ctx, "ops checks",
+                                        asyncio.to_thread(ops_checks.precheck, client(), diag, calls, symptoms))
+            if why:
+                return await _escalate(ctx, why, _ops_extra(diag))
+            pre, symptoms = res
+            ctx.add_checks(pre)
+            await ctx.event("checks", {"tier": "ops", "checks": [c.model_dump() for c in pre]})
+            await asyncio.to_thread(ctx.flush)
+            if any(c.name == "ops_no_ground_truth_access" and not c.passed for c in pre):
+                # a later round would still carry what was read: stop and let a human look
+                return await _escalate(ctx, "the investigator queried the agent's own bookkeeping "
+                                            "(agent_ops / governance)", _ops_extra(diag))
+            if failed := [c for c in pre if not c.passed]:
+                feedback = failed
+                continue
+
+            # 3. Critic (DeepSeek; sees the request, diagnosis, patch diff and check results)
+            if use_critic:
+                verdict, why = await _phase(ctx, "critic", ops.review(ctx, diag, pre, silver_text))
+                if why:
+                    return await _escalate(ctx, why, _ops_extra(diag))
+                ctx.verdicts[ctx.round] = verdict.model_dump()
+                await ctx.event("critic", verdict.model_dump())
+                if verdict.verdict == "revise":
+                    if not verdict.issues:  # the critic itself failed
+                        return await _escalate(ctx, verdict.summary, _ops_extra(diag))
+                    feedback = [i.model_dump() for i in verdict.high()]
+                    continue
+
+            # 4. Slow tier: the patch runs in the dev pipeline and code measures the symptom in silver. It holds the
+            #    dev-pipeline lock and has its own pipeline timeouts, so it is not cut short mid-update.
+            if run_slow_tier:
+                if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+                    return await _escalate(ctx, f"{why} before the pipeline check", _ops_extra(diag))
+                await ctx.event("stage", {"stage": "pipeline", "text": "Applying the patch in the dev pipeline, "
+                                                                       "validating, updating (2-5 min)"})
+                with span("ops_slow_checker", "TOOL"):
+                    slow_checks = await asyncio.to_thread(ops_checks.run_in_dev, diag.fix)
+                ctx.add_checks(slow_checks)
+                await ctx.event("checks", {"tier": "slow", "checks": [c.model_dump() for c in slow_checks]})
+                if failed := [c for c in slow_checks if not c.passed]:
+                    feedback = failed
+                    continue
+
+            h = ops.ops_hash(ctx.run_id, diag.public(), diag.fix)
+            ctx.result = {**_ops_extra(diag), "patch_diff": ops.patch_diff(silver_text, diag.fix),
+                          "artifact_hash": h, "verified_in_dev": run_slow_tier,
+                          "critic": ctx.verdicts.get(ctx.round), "trace_url": trace_url(ctx.trace_id)}
+            ctx.set_status("awaiting_approval", artifact_hash=h)
+            await ctx.event("done", {"status": ctx.status, "summary": ctx.summary()})
+            await asyncio.to_thread(ctx.flush)
+            return ctx
+    return await _escalate(ctx, f"still failing after {config.MAX_ROUNDS} rounds", _ops_extra(diag))
 
 
 def load_summary(run_id: str) -> dict:
