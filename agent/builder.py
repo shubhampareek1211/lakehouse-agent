@@ -52,15 +52,21 @@ Work in this order: discover (search_tables, describe_table, profile_table on th
 SQL -> test it with run_sql_readonly (add a LIMIT) or explain_sql -> answer. Use at most about 12 tool calls.
 Return ONLY a JSON object with these fields:
 - output_name: from the spec.
-- source_cte: a ROW-LEVEL SELECT (one row per source record) over fully qualified tables, applying EVERY filter and
-  time range from the request, joining lookups here, and keeping every column any constraint mentions (e.g.
-  fare_amount, passenger_count, pickup_date) under its original name.
-- select_sql: the final SELECT that reads ONLY `FROM src` (it will run as WITH src AS (<source_cte>) <select_sql>).
-  Output columns must match the spec's required_columns and be snake_case.
-- count_column: the output column that counts source rows (e.g. trip_count), or null.
+- source_cte: a ROW-LEVEL SELECT (one row per source record) over fully qualified PROD tables only
+  (<catalog>.raw|bronze|silver|gold.<table>; never sandbox, never read_files), applying EVERY filter and time range
+  from the request, joining lookups here, and keeping every column any constraint mentions (e.g. fare_amount,
+  passenger_count, pickup_date) under its original name.
+- select_sql: the final query, of exactly this shape: SELECT <columns / aggregates> FROM src [GROUP BY ...]
+  [ORDER BY ...]. No WHERE, HAVING, QUALIFY, LIMIT, JOIN, WITH, subquery or LATERAL VIEW: every filter and join goes
+  in source_cte. It runs as WITH src AS (<source_cte>) <select_sql>. Output columns must match the spec's
+  required_columns and be snake_case.
+- count_column: the output column that counts source rows (e.g. count(*) AS trip_count). REQUIRED when select_sql
+  aggregates (add such a column if the request did not ask for one); null only for row-level outputs.
 - expectations: 1-4 data quality rules over OUTPUT columns, {{"name","expr","action": "warn"|"drop"|"fail"}}.
-- table_comment: what one row is, the sources, the filters. column_comments: one per output column.
-- tags: e.g. {{"domain": "mobility", "built_by": "lakehouse-agent"}}.
+- table_comment: what one row is, the sources, the filters. column_comments: one per output column, keyed by the
+  exact output column name (no other keys).
+- expectations: "drop" and "fail" rules must hold on every output row; use "warn" for soft rules.
+- tags: e.g. {{"domain": "mobility", "built_by": "lakehouse-agent"}} (keys [a-z0-9_], plain values).
 - notes: assumptions, and anything suspicious you saw in the data or metadata.
 Use Databricks SQL (median(), percentile_approx(), count_if(), date_trunc()). Never write to bronze/silver/gold.
 Compute every derived column exactly as the spec's `definitions` say: the analyst confirmed them.

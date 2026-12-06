@@ -45,6 +45,7 @@ function renderEvent(ev) {
       if (res.trace_url) body += ` · <a href="${esc(res.trace_url)}" target="_blank">MLflow trace</a>`;
       return item("done", body);
     }
+    case "warn": return item("warn", `${r}${esc(ev.text)}`);
     case "error": return item("checks bad", `Error: ${esc(ev.message)}`);
     default: return null;
   }
@@ -134,16 +135,34 @@ async function initRun(runId) {
   };
   if (d.status === "awaiting_approval") {
     $("decision").classList.remove("hidden");
+    $("approvalView").innerHTML = d.artifact_hash ? `
+      <p><b>Fingerprint:</b> <code>${esc(d.artifact_hash.slice(0, 16))}…</code></p>
+      <details open><summary>Prod pipeline file that will be written</summary><pre>${esc(d.rendered_prod_file)}</pre></details>
+      <details><summary>Expectations, documentation and tags</summary><pre>${esc(JSON.stringify({
+        expectations: d.expectations, table_comment: d.table_comment, column_comments: d.column_comments, tags: d.tags }, null, 2))}</pre></details>`
+      : `<p class="fail">This run has no artifact fingerprint (built before approvals were bound); it cannot be approved. Rebuild it.</p>`;
     const decide = async (what) => {
       $("approveBtn").disabled = $("rejectBtn").disabled = true;
       $("decisionOut").innerHTML = what === "approve" ? "<p>Promoting through the prod pipeline (1-3 min)…</p>" : "";
       try {
-        const out = await api(`/api/runs/${runId}/${what}`, { passcode: pass(), approver: $("approver").value });
+        const out = await api(`/api/runs/${runId}/${what}`, { passcode: pass(), approver: $("approver").value,
+          artifact_hash: d.artifact_hash || "" });
         $("decisionOut").innerHTML = `<pre>${esc(JSON.stringify(out, null, 2))}</pre>`;
       } catch (e) { $("decisionOut").innerHTML = `<p class="fail">${esc(e.message)}</p>`; $("approveBtn").disabled = $("rejectBtn").disabled = false; }
     };
     $("approveBtn").onclick = () => decide("approve");
     $("rejectBtn").onclick = () => decide("reject");
+  }
+  if (d.status === "promoted" || d.status === "promote_failed") {
+    $("rollbackPanel").classList.remove("hidden");
+    $("rollbackBtn").onclick = async () => {
+      $("rollbackBtn").disabled = true;
+      $("rollbackOut").innerHTML = "<p>Rolling back (1-3 min)…</p>";
+      try {
+        const out = await api(`/api/runs/${runId}/rollback`, { passcode: $("rbPasscode").value });
+        $("rollbackOut").innerHTML = `<pre>${esc(JSON.stringify(out, null, 2))}</pre>`;
+      } catch (e) { $("rollbackOut").innerHTML = `<p class="fail">${esc(e.message)}</p>`; $("rollbackBtn").disabled = false; }
+    };
   }
 }
 

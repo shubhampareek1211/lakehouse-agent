@@ -94,7 +94,13 @@ class SpecProblem(BaseModel):
 
 
 def predicate_columns(predicate: str) -> set[str]:
-    """Column names a predicate references. Raises ValueError if it isn't a single boolean expression."""
+    """Column names a predicate references. Raises ValueError if it isn't a single boolean expression. The text goes
+    through guards.check_expression first (no comments, ';', subqueries, forbidden functions, paren escapes), the same
+    gate every LLM-written fragment passes before the checker places it into SQL."""
+    from agent.guards import check_expression
+    res = check_expression(predicate)
+    if not res.allowed:
+        raise ValueError(res.reason)
     try:
         tree = sqlglot.parse_one(f"SELECT 1 WHERE {predicate}", read="databricks")
     except sqlglot.errors.SqlglotError as e:

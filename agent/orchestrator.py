@@ -5,7 +5,8 @@ BUILD:   spec (confirmed by the human) -> [builder -> fast checker -> critic] x 
 EXPLORE: explorer -> re-run its evidence SQL through the guard -> answer with the numbers verified
 
 Every limit is enforced here: MAX_ROUNDS builder rounds (checker or critic failures each cost a round), a token
-budget and a wall-clock deadline. Hitting any of them escalates to the human with the full evidence trail.
+budget and a deadline on active time, checked before every phase; each LLM phase also gets the remaining time as
+its timeout. Hitting any of them escalates to the human with the full evidence trail.
 """
 import asyncio
 import json
@@ -14,7 +15,7 @@ import config
 from agent import builder, critic
 from agent.artifacts import CheckResult
 from agent.checker import fast, slow
-from agent.context import Emit, RunContext
+from agent.context import TRANSITIONS, Emit, RunContext, StateError, artifact_hash, transition
 from agent.llm import span, trace_url
 from agent.spec import RequestSpec
 from mcp_server.databricks_client import client
@@ -23,60 +24,123 @@ from mcp_server.databricks_client import client
 async def propose_spec(request: str, emit: Emit = None) -> tuple[RunContext, list[str]]:
     """Step 1 of a build: extract a typed spec for the human to confirm or edit."""
     ctx = RunContext.new("build", request, emit=emit)
-    with span("propose_spec", "CHAIN", {"request": request}) as s:
-        ctx.trace_id = getattr(s, "trace_id", None)
-        spec, problems = await builder.extract_spec(ctx)
+    await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    try:
+        with span("propose_spec", "CHAIN", {"request": request}) as s:
+            ctx.trace_id = getattr(s, "trace_id", None)
+            spec, problems = await builder.extract_spec(ctx)
+    except BaseException as e:
+        await _fail(ctx, e)
+        raise
     ctx.spec = spec
     await ctx.event("spec", {"spec": spec.model_dump(mode="json"), "problems": problems})
     ctx.set_status("awaiting_spec_confirmation", problems=problems)
-    ctx.flush()
+    await asyncio.to_thread(ctx.flush)
     return ctx, problems
 
 
-async def run_build(run_id: str, spec: RequestSpec, emit: Emit = None, use_critic: bool = True,
-                    run_slow_tier: bool = True) -> RunContext:
-    """Step 2: build against the confirmed spec until checks + critic pass, then wait for human approval."""
-    ctx = RunContext.load(run_id)
-    ctx.emit, ctx.spec = emit, spec
-    ctx.set_status("building")
+def start_build(run_id: str, spec: RequestSpec | None = None) -> RunContext:
+    """Move a confirmed run to 'building' (flushed) under the run lock. Blocking. A second caller gets StateError,
+    so the same run can never be built twice in parallel. With `spec`, confirms it first (CLI path)."""
+    def set_spec(ctx: RunContext) -> None:
+        if spec is not None:
+            ctx.spec = spec.model_copy(update={"verbatim_request": ctx.request})
+            if ctx.status == "awaiting_spec_confirmation":
+                ctx.set_status("spec_confirmed")
+        if ctx.spec is None:
+            raise StateError(run_id, ctx.status, "building")
+    allowed = {"spec_confirmed"} | ({"awaiting_spec_confirmation"} if spec is not None else set())
+    return transition(run_id, allowed, "building", update=set_spec)
+
+
+async def run_build(run_id: str, spec: RequestSpec | None = None, emit: Emit = None, use_critic: bool = True,
+                    run_slow_tier: bool = True, ctx: RunContext | None = None) -> RunContext:
+    """Step 2: build against the confirmed spec until checks + critic pass, then wait for human approval.
+
+    `ctx` is a run already moved to 'building' by start_build() (the web app does that before streaming).
+    Whatever happens (exception, cancellation, limits), the run ends in awaiting_approval, escalated or failed,
+    and its scratch table is dropped."""
+    if ctx is None:
+        ctx = await asyncio.to_thread(start_build, run_id, spec)
+    ctx.emit = emit
+    try:
+        return await _build_loop(ctx, use_critic, run_slow_tier)
+    except BaseException as e:  # includes cancellation: never leave a run in 'building'
+        await _fail(ctx, e)
+        raise
+    finally:
+        try:
+            await asyncio.shield(asyncio.to_thread(fast.drop_scratch, client(), ctx.run_id))
+        except BaseException:
+            pass
+
+
+async def _phase(ctx: RunContext, what: str, coro, floor_s: float = 5.0):
+    """Run one phase with the run's remaining time as its timeout. Returns (result, None) or (None, reason)."""
+    if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+        coro.close()
+        return None, f"{why} before {what}"
+    remaining = ctx.remaining(config.RUN_DEADLINE_S)
+    if remaining < floor_s:
+        coro.close()
+        return None, f"not enough time left for {what} ({remaining:.0f}s of {config.RUN_DEADLINE_S}s)"
+    try:
+        return await asyncio.wait_for(coro, timeout=remaining), None
+    except asyncio.TimeoutError:
+        return None, f"time limit exceeded ({config.RUN_DEADLINE_S}s) during {what}"
+
+
+async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> RunContext:
+    spec = ctx.spec
     feedback: list | None = None
     art = None
-    with span("run_build", "CHAIN", {"run_id": run_id, "request": ctx.request}) as root:
+    with span("run_build", "CHAIN", {"run_id": ctx.run_id, "request": ctx.request}) as root:
         ctx.trace_id = ctx.trace_id or getattr(root, "trace_id", None)
         for round_no in range(1, config.MAX_ROUNDS + 1):
             ctx.round = round_no
             # 1. Builder (Gemini, tools via our MCP server)
-            art = await builder.build(ctx, feedback, art)
+            new_art, why = await _phase(ctx, "builder", builder.build(ctx, feedback, art))
+            if why:
+                return await _escalate(ctx, why)
+            art = new_art
+            if art.output_name != spec.output_name:  # the confirmed spec decides the name, not the builder
+                await ctx.event("warn", {"text": f"builder named the output '{art.output_name}'; using the "
+                                                 f"confirmed name '{spec.output_name}'"})
+                art = art.model_copy(update={"output_name": spec.output_name})
             ctx.add_artifacts(art)
             await ctx.event("artifacts", {"artifacts": art.model_dump()})
 
             # 2. Fast checker (code, no LLM)
             with span(f"fast_checker_r{ctx.round}", "TOOL"):
-                checks = await asyncio.to_thread(fast.run_fast, client(), art, spec, ctx.run_id)
+                checks, why = await _phase(ctx, "fast checker",
+                                           asyncio.to_thread(fast.run_fast, client(), art, spec, ctx.run_id))
+            if why:
+                return await _escalate(ctx, why)
             ctx.add_checks(checks)
             await ctx.event("checks", {"tier": "fast", "checks": [c.model_dump() for c in checks]})
-            ctx.flush()
+            await asyncio.to_thread(ctx.flush)
             if failed := fast.failed(checks):
                 feedback = failed
-                if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
-                    return await _escalate(ctx, why)
                 continue
 
             # 3. Critic (DeepSeek; sees only request, spec, artifacts, check results)
             if use_critic:
-                verdict = await critic.review(ctx, spec, art, checks)
+                verdict, why = await _phase(ctx, "critic", critic.review(ctx, spec, art, checks))
+                if why:
+                    return await _escalate(ctx, why)
                 ctx.verdicts[ctx.round] = verdict.model_dump()
                 await ctx.event("critic", verdict.model_dump())
                 if verdict.verdict == "revise":
                     if not verdict.issues:  # the critic itself failed
                         return await _escalate(ctx, verdict.summary)
                     feedback = [i.model_dump() for i in verdict.high()]
-                    if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
-                        return await _escalate(ctx, why)
                     continue
 
-            # 4. Slow checker (dev pipeline: guard, validate, update this dataset, expectations)
+            # 4. Slow checker (dev pipeline: guard, validate, update this dataset, expectations). It has its own
+            #    pipeline timeouts and cleans up its dev file itself, so it is not cut short mid-update.
             if run_slow_tier:
+                if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+                    return await _escalate(ctx, f"{why} before the pipeline check")
                 await ctx.event("stage", {"stage": "pipeline", "text": "Writing the dev pipeline file, validating, "
                                                                        "running the update (1-3 min)"})
                 with span("slow_checker", "TOOL"):
@@ -85,18 +149,15 @@ async def run_build(run_id: str, spec: RequestSpec, emit: Emit = None, use_criti
                 await ctx.event("checks", {"tier": "slow", "checks": [c.model_dump() for c in slow_checks]})
                 if failed := [c for c in slow_checks if not c.passed]:
                     feedback = failed
-                    slow.remove_dev_file(art)
                     continue
 
-            ctx.result = {"output_name": art.output_name, "critic": ctx.verdicts.get(ctx.round),
+            h = artifact_hash(art, ctx.run_id)
+            ctx.result = {"output_name": art.output_name, "artifact_hash": h, "critic": ctx.verdicts.get(ctx.round),
                           "trace_url": trace_url(ctx.trace_id)}
-            ctx.set_status("awaiting_approval")
+            ctx.set_status("awaiting_approval", artifact_hash=h)
             await ctx.event("done", {"status": ctx.status, "summary": ctx.summary()})
-            await asyncio.to_thread(fast.drop_scratch, client(), ctx.run_id)
-            ctx.flush()
+            await asyncio.to_thread(ctx.flush)
             return ctx
-    if art is not None:
-        slow.remove_dev_file(art)
     return await _escalate(ctx, f"still failing after {config.MAX_ROUNDS} rounds")
 
 
@@ -106,25 +167,44 @@ async def _escalate(ctx: RunContext, why: str) -> RunContext:
                   "critic": ctx.verdicts.get(ctx.round), "trace_url": trace_url(ctx.trace_id)}
     ctx.set_status("escalated", reason=why)
     await ctx.event("done", {"status": "escalated", "reason": why, "summary": ctx.summary()})
-    await asyncio.to_thread(fast.drop_scratch, client(), ctx.run_id)
-    ctx.flush()
+    await asyncio.to_thread(ctx.flush)
     return ctx
+
+
+async def _fail(ctx: RunContext, e: BaseException) -> None:
+    """Record an unexpected exception (or cancellation) as status 'failed', if the run is still in progress."""
+    if "failed" not in TRANSITIONS.get(ctx.status, set()):
+        return
+    why = "cancelled" if isinstance(e, asyncio.CancelledError) else f"{type(e).__name__}: {str(e)[:300]}"
+    ctx.result = {**ctx.result, "error": why, "trace_url": trace_url(ctx.trace_id)}
+    try:
+        ctx.set_status("failed", reason=why)
+        await asyncio.shield(asyncio.to_thread(ctx.flush))
+    except BaseException:
+        pass
 
 
 async def run_explore(question: str, emit: Emit = None) -> RunContext:
     ctx = RunContext.new("explore", question, emit=emit)
-    with span("run_explore", "CHAIN", {"question": question}) as root:
-        ctx.trace_id = getattr(root, "trace_id", None)
-        ctx.round = 1
-        ans = await builder.explore(ctx)
-        verified, details = await asyncio.to_thread(_verify_answer, ans)
-        ctx.add_checks([CheckResult(name="evidence_reproduces_numbers", passed=verified, details=details,
-                                    evidence_sql=ans.evidence_sql)])
+    await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    try:
+        with span("run_explore", "CHAIN", {"question": question}) as root:
+            ctx.trace_id = getattr(root, "trace_id", None)
+            ctx.round = 1
+            ans, why = await _phase(ctx, "explorer", builder.explore(ctx))
+            if why:
+                raise TimeoutError(why)
+            verified, details = await asyncio.to_thread(_verify_answer, ans)
+            ctx.add_checks([CheckResult(name="evidence_reproduces_numbers", passed=verified, details=details,
+                                        evidence_sql=ans.evidence_sql)])
+    except BaseException as e:
+        await _fail(ctx, e)
+        raise
     ctx.result = {"answer": ans.model_dump(), "verified": verified, "details": details,
                   "trace_url": trace_url(ctx.trace_id)}
     ctx.set_status("answered" if verified else "answered_unverified")
     await ctx.event("done", {"status": ctx.status, "summary": ctx.summary()})
-    ctx.flush()
+    await asyncio.to_thread(ctx.flush)
     return ctx
 
 

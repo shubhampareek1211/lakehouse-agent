@@ -46,5 +46,5 @@ table.runs { width: 100%; border-collapse: collapse; background: var(--card); bo
 table.runs th, table.runs td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; font-size: 13px; vertical-align: top; }
 .status { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); white-space: nowrap; }
 .s-promoted, .s-answered, .s-awaiting_approval { color: var(--good); border-color: var(--good); }
-.s-escalated, .s-rejected, .s-promotion_failed, .s-answered_unverified { color: var(--bad); border-color: var(--bad); }
+.s-escalated, .s-rejected, .s-promote_failed, .s-failed, .s-answered_unverified { color: var(--bad); border-color: var(--bad); }
 .how ol li { margin-bottom: 6px; }

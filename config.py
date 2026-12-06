@@ -30,6 +30,7 @@ WAREHOUSE_ID = _opt("SQL_WAREHOUSE_ID")
 CATALOG = _opt("CATALOG", "databrickslearning")
 SANDBOX = f"{CATALOG}.sandbox"
 AGENT_OPS = f"{CATALOG}.agent_ops"
+GOVERNANCE = f"{CATALOG}.governance"  # approvals: promoter-sp writes, agent-sp can only read
 PROD_SCHEMAS = ("raw", "bronze", "silver", "gold")
 DEV_PIPELINE_ID = _opt("DEV_PIPELINE_ID")
 PROD_PIPELINE_ID = _opt("PROD_PIPELINE_ID")
@@ -57,6 +58,7 @@ MAX_RESULT_CHARS = 8000
 # App ------------------------------------------------------------------------------------------------
 MCP_TOKEN = _opt("MCP_TOKEN")
 RUN_PASSCODE = _opt("RUN_PASSCODE")
+APPROVE_PASSCODE = _opt("APPROVE_PASSCODE")  # separate secret for approve/reject/rollback; unset = approvals disabled
 MAX_LIVE_RUNS_PER_DAY = int(_opt("MAX_LIVE_RUNS_PER_DAY", "20"))
 KILL_SWITCH = _opt("AGENT_KILL_SWITCH", "false").lower() == "true"
 

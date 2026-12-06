@@ -6,8 +6,12 @@ API:    POST /api/spec                 extract a typed spec from a request (pass
         GET  /api/runs/{id}/build      SSE: run the generator/critic loop (passcode); the run executes inside this
                                        request, because Cloud Run throttles CPU once a response has returned
         GET  /api/explore              SSE: answer a data question (passcode)
-        GET  /api/runs, /api/runs/{id} history and one run's full record (no passcode: replay is free)
-        POST /api/runs/{id}/approve | /reject   human decision; approve promotes to prod (passcode)
+        GET  /api/runs, /api/runs/{id} history and one run's full record (no passcode: replay is free), including
+                                       the exact prod file an approval would ship and its artifact_hash
+        POST /api/runs/{id}/approve | /reject | /rollback
+                                       human decision (APPROVE_PASSCODE, separate from the run passcode); approve
+                                       must send the artifact_hash it was shown and promotes to prod
+Run states move only along agent.context.TRANSITIONS; a request that doesn't fit the current state gets 409.
 """
 import asyncio
 import hmac
@@ -67,14 +71,27 @@ def _check_live(passcode: str | None) -> None:
     if not config.RUN_PASSCODE or not hmac.compare_digest(passcode or "", config.RUN_PASSCODE):
         raise HTTPException(403, "Wrong or missing passcode. Recorded runs can be replayed from History without one.")
     from mcp_server.databricks_client import client
-    n = client().scalar(f"SELECT count(DISTINCT run_id) FROM {config.AGENT_OPS}.runs "
-                        f"WHERE status = 'created' AND ts >= current_date()") or 0
+    # Each spec extraction / explore writes one 'created' row and each build one 'building' row, at start.
+    n = client().scalar(f"SELECT count(*) FROM {config.AGENT_OPS}.runs "
+                        f"WHERE status IN ('created', 'building') AND ts >= current_date()") or 0
     if int(n) >= config.MAX_LIVE_RUNS_PER_DAY:
         raise HTTPException(429, f"Daily limit of {config.MAX_LIVE_RUNS_PER_DAY} live runs reached.")
 
 
+def _check_approver(passcode: str | None) -> None:
+    """Approve / reject / rollback use their own secret, never the (published) run passcode."""
+    if not config.APPROVE_PASSCODE:
+        raise HTTPException(503, "Approvals are disabled on this deployment (APPROVE_PASSCODE is not set).")
+    if not hmac.compare_digest(passcode or "", config.APPROVE_PASSCODE):
+        raise HTTPException(403, "Wrong or missing approval passcode.")
+
+
+_background: set[asyncio.Task] = set()  # runs whose browser went away keep a strong reference until they finish
+
+
 def _sse(work) -> StreamingResponse:
-    """Run `work(emit)` inside this request and stream its events as server-sent events."""
+    """Run `work(emit)` and stream its events as server-sent events. A client disconnect does NOT cancel the run:
+    it finishes (and records its final status) on its own; the History page shows the result."""
     queue: asyncio.Queue = asyncio.Queue()
 
     async def emit(event: dict) -> None:
@@ -103,7 +120,8 @@ def _sse(work) -> StreamingResponse:
                     break
         finally:
             if not task.done():
-                task.cancel()
+                _background.add(task)
+                task.add_done_callback(_background.discard)
 
     return StreamingResponse(stream(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -174,34 +192,46 @@ async def api_spec(body: SpecRequest):
 @app.post("/api/runs/{run_id}/confirm")
 async def api_confirm(run_id: str, body: ConfirmRequest):
     _check_live(body.passcode)
-    from agent.context import RunContext
+    from agent.context import StateError, transition
+    from agent.promote import name_collision
     from agent.spec import RequestSpec, validate_spec
+    from mcp_server.databricks_client import client
     try:
         spec = RequestSpec.model_validate(body.spec)
     except Exception as e:
         raise HTTPException(400, f"Spec is not valid: {e}")
-    ctx = await asyncio.to_thread(RunContext.load, run_id)
-    spec = spec.model_copy(update={"verbatim_request": ctx.request})
     problems = [f"{p.where}: {p.problem}" for p in validate_spec(spec)]
     if problems:
         raise HTTPException(400, "; ".join(problems))
-    ctx.spec = spec
-    ctx.set_status("spec_confirmed")
-    await asyncio.to_thread(ctx.flush)
+    if (why := await asyncio.to_thread(name_collision, spec.output_name, client())):
+        raise HTTPException(400, f"output_name: {why}; choose another name")
+
+    def set_spec(ctx):
+        ctx.spec = spec.model_copy(update={"verbatim_request": ctx.request})  # the request is never edited
+    try:
+        await asyncio.to_thread(transition, run_id, {"created", "awaiting_spec_confirmation", "spec_confirmed"},
+                                "spec_confirmed", set_spec)
+    except StateError as e:
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
     return {"ok": True}
 
 
 @app.get("/api/runs/{run_id}/build")
 async def api_build(run_id: str, passcode: str | None = None, critic: bool = True):
     _check_live(passcode)
-    from agent.context import RunContext
-    from agent.orchestrator import run_build
-    ctx = await asyncio.to_thread(RunContext.load, run_id)
-    if ctx.status != "spec_confirmed" or ctx.spec is None:
-        raise HTTPException(409, f"Run is '{ctx.status}'; confirm the spec first.")
+    from agent.context import StateError
+    from agent.orchestrator import run_build, start_build
+    try:  # 'building' is written and flushed before streaming starts, so a second request gets 409
+        ctx = await asyncio.to_thread(start_build, run_id)
+    except StateError as e:
+        raise HTTPException(409, f"{e}. Confirm the spec first; a run is built once.")
+    except KeyError:
+        raise HTTPException(404, "run not found")
 
     async def work(emit):
-        await run_build(run_id, ctx.spec, emit=emit, use_critic=critic)
+        await run_build(run_id, ctx.spec, emit=emit, use_critic=critic, ctx=ctx)
     return _sse(work)
 
 
@@ -235,10 +265,11 @@ async def api_run(run_id: str):
                         f"AND kind NOT IN ('mcp_call') ORDER BY seq", p, max_rows=2000).rows
         status_rows = db.sql(f"SELECT seq, CAST(ts AS STRING), status FROM {config.AGENT_OPS}.runs WHERE run_id = :r "
                              f"ORDER BY seq", p, max_rows=200).rows
-        decision = db.sql(f"SELECT decision, approver, CAST(ts AS STRING) FROM {config.AGENT_OPS}.approvals_current "
-                          f"WHERE run_id = :r", p, max_rows=1).rows
+        decision = db.sql(f"SELECT decision, approver, CAST(ts AS STRING) FROM {config.GOVERNANCE}.approvals_current "
+                          f"WHERE run_id = :r", p, max_rows=1).rows  # trusted table (promoter-sp writes only)
+        summary = json.loads(run[0][3])
         return {"run_id": run_id, "mode": run[0][0], "status": run[0][1], "ts": run[0][2],
-                "summary": json.loads(run[0][3]),
+                "summary": summary, **_approval_view(db, run_id, summary),
                 "events": [{"seq": int(s), "ts": ts, "type": k, **json.loads(pl)} for s, ts, k, pl in events],
                 "statuses": [{"seq": int(s), "ts": ts, "status": st} for s, ts, st in status_rows],
                 "decision": ({"decision": decision[0][0], "approver": decision[0][1], "ts": decision[0][2]}
@@ -246,24 +277,72 @@ async def api_run(run_id: str):
     return await asyncio.to_thread(load)
 
 
-@app.post("/api/runs/{run_id}/approve")
-async def api_approve(run_id: str, body: Decision):
-    _check_live(body.passcode)
-    from agent import promote
-    await asyncio.to_thread(promote.record_decision, run_id, "approve", body.approver, body.note)
+def _approval_view(db, run_id: str, summary: dict) -> dict:
+    """What the approver must see: the exact prod file, expectations, docs and tags, and the hash binding them."""
+    h = (summary.get("result") or {}).get("artifact_hash")
+    if not h:
+        return {"artifact_hash": None}
+    from agent.artifacts import BuildArtifacts
+    from agent.promote import prod_text
+    rows = db.sql(f"SELECT payload FROM {config.AGENT_OPS}.artifacts WHERE run_id = :r AND kind = 'build' "
+                  f"ORDER BY seq DESC LIMIT 1", {"r": run_id}, max_rows=1).rows
+    if not rows:
+        return {"artifact_hash": h}
+    payload = json.loads(rows[0][0])
+    payload.pop("artifact_hash", None)
     try:
-        return await asyncio.to_thread(promote.promote, run_id)
-    except PermissionError as e:
+        art = BuildArtifacts.model_validate(payload)
+    except Exception as e:  # stored before a validator tightened: show why, never approvable
+        return {"artifact_hash": None, "rendered_prod_file": f"-- artifacts no longer valid: {str(e)[:300]}"}
+    try:
+        rendered = prod_text(art, run_id, summary.get("request", ""))
+    except Exception as e:
+        rendered = f"-- could not render: {e}"
+    return {"artifact_hash": h, "rendered_prod_file": rendered,
+            "expectations": [e.model_dump() for e in art.expectations], "column_comments": art.column_comments,
+            "table_comment": art.table_comment, "tags": art.tags}
+
+
+class Approval(Decision):
+    artifact_hash: str = ""
+
+
+@app.post("/api/runs/{run_id}/approve")
+async def api_approve(run_id: str, body: Approval):
+    _check_approver(body.passcode)
+    from agent import promote
+    try:
+        return await asyncio.to_thread(promote.approve, run_id, body.artifact_hash, body.approver, body.note)
+    except PermissionError as e:  # PromotionRefused: wrong state, hash mismatch, guard, name collision
         raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
 
 
 @app.post("/api/runs/{run_id}/reject")
 async def api_reject(run_id: str, body: Decision):
-    _check_live(body.passcode)
+    _check_approver(body.passcode)
     from agent import promote
-    await asyncio.to_thread(promote.record_decision, run_id, "reject", body.approver, body.note)
-    await asyncio.to_thread(promote.reject, run_id)
-    return {"ok": True}
+    from agent.context import StateError
+    try:
+        return await asyncio.to_thread(promote.reject, run_id, body.approver, body.note)
+    except StateError as e:
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
+
+
+@app.post("/api/runs/{run_id}/rollback")
+async def api_rollback(run_id: str, body: Decision):
+    _check_approver(body.passcode)
+    from agent import promote
+    from agent.context import StateError
+    try:
+        return await asyncio.to_thread(promote.rollback, run_id)
+    except StateError as e:
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
 
 
 @app.get("/health")  # Cloud Run reserves paths ending in "z" (Pulse learned this with /healthz)

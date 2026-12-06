@@ -1,85 +1,202 @@
 """The ONLY code that writes prod (brief §6). Runs as promoter-sp, and only after a recorded human approval.
 
-promote(run_id):  re-render the approved artifacts as gold.<name> -> write into the prod pipeline's analyst folder
-                  -> prod update refreshing just that dataset -> apply UC tags -> append status 'promoted'
-reject(run_id):   remove the dev draft, append 'rejected'
-rollback(run_id): delete the prod file, update prod (the dataset is dropped), append 'rolled_back'
+approve(run_id, artifact_hash, approver):
+    under the run lock: status must be awaiting_approval; the hash the approver saw must equal the hash stored when
+    the run reached awaiting_approval AND the hash of the artifacts promote is about to ship; the exact prod file
+    text must pass the pipeline guard; the name must not collide with anything in gold. Only then the approval row
+    is written and the run moves to 'promoting' (a second approve sees 'promoting' and is a no-op).
+    Then: write gold.<name> into the prod analyst folder -> prod update refreshing just that dataset -> UC tags ->
+    'promoted'. Any failure removes the prod file again and ends in 'promote_failed'.
+reject(run_id):   only from awaiting_approval; append 'rejected'.
+rollback(run_id): from promoted or promote_failed: delete the prod file, update prod (the dataset is dropped).
+
+Trust split: decisions live in <catalog>.governance.approvals, which only promoter-sp can write (agent-sp can read).
+Run state and artifacts live in agent_ops, which agent-sp can write, so they are UNTRUSTED here: promote recomputes
+the hash of the artifacts it is about to ship and requires it to equal the artifact_hash in the trusted approval.
+A swapped artifacts row therefore fails closed instead of reaching gold.
 """
+import json
+
 import config
-from agent.context import RunContext
+from agent import guards
+from agent.context import RunContext, StateError, artifact_hash, run_lock
 from agent.render import file_name, render
 from mcp_server.databricks_client import client
+from mcp_server.tools.common import log_event
 
 PROD_SCHEMA = "gold"
+CORE_GOLD = {"daily_trips_by_borough", "monthly_revenue_by_vendor"}  # datasets the prod pipeline itself owns
+DONE = {"promoting", "promoted", "promote_failed", "rolled_back"}
 
 
-def record_decision(run_id: str, decision: str, approver: str, note: str = "") -> None:
-    client().ops_insert("approvals", [{"run_id": run_id, "decision": decision, "approver": approver[:100],
-                                       "payload": {"note": note[:1000]}}])
+class PromotionRefused(PermissionError):
+    """Approval refused before anything was written (wrong state, hash mismatch, guard, name collision)."""
 
 
-def _approved(run_id: str) -> bool:
-    r = client().sql(f"SELECT decision FROM {config.AGENT_OPS}.approvals_current WHERE run_id = :r", {"r": run_id},
-                     max_rows=1)
-    return bool(r.rows) and r.rows[0][0] == "approve"
+def record_decision(run_id: str, decision: str, approver: str, artifact_hash_: str | None, note: str = "") -> None:
+    """Append a human decision to the governance table, as promoter-sp (agent-sp cannot write there)."""
+    client("promoter").sql(
+        f"INSERT INTO {config.GOVERNANCE}.approvals (run_id, ts, decision, approver, artifact_hash, payload) "
+        f"VALUES (:run_id, current_timestamp(), :decision, :approver, :artifact_hash, :payload)",
+        {"run_id": run_id, "decision": decision, "approver": approver[:100], "artifact_hash": artifact_hash_,
+         "payload": json.dumps({"note": note[:1000]})}, max_rows=1)
 
 
-def promote(run_id: str) -> dict:
-    ctx = RunContext.load(run_id)
-    if ctx.status != "awaiting_approval":
-        raise PermissionError(f"run {run_id} is '{ctx.status}', not awaiting approval")
-    if not _approved(run_id):
-        raise PermissionError(f"run {run_id} has no recorded human approval")
-    art = ctx.final_artifacts()
+def trusted_decision(run_id: str) -> tuple[str, str | None] | None:
+    """(decision, artifact_hash) from governance.approvals_current, or None."""
+    r = client("promoter").sql(f"SELECT decision, artifact_hash FROM {config.GOVERNANCE}.approvals_current "
+                               f"WHERE run_id = :r", {"r": run_id}, max_rows=1)
+    return (r.rows[0][0], r.rows[0][1]) if r.rows else None
+
+
+def prod_text(art, run_id: str, request: str) -> str:
+    return render(art, run_id, request, target_schema=PROD_SCHEMA)
+
+
+def name_collision(output_name: str, db=None) -> str | None:
+    """Why `output_name` cannot be promoted as a new gold dataset, or None. Checks core names, an existing prod
+    analyst file and an existing gold table/view."""
+    if output_name in CORE_GOLD:
+        return f"'{output_name}' is a core gold dataset owned by the prod pipeline"
+    db = db or client("promoter")
+    try:
+        names = {p.rsplit("/", 1)[-1] for p in db.list_files(f"{config.PROD_ROOT}/analyst")}
+    except Exception:
+        names = set()
+    if f"{output_name}.sql" in names:
+        return f"a prod analyst file '{output_name}.sql' already exists (from another run)"
+    n = db.scalar(f"SELECT count(*) FROM {config.CATALOG}.information_schema.tables "
+                  f"WHERE table_schema = :s AND table_name = :n", {"s": PROD_SCHEMA, "n": output_name})
+    if int(n or 0):
+        return f"{config.CATALOG}.{PROD_SCHEMA}.{output_name} already exists"
+    return None
+
+
+def _refuse(ctx: RunContext, why: str, **extra) -> None:
+    log_event("guard_blocked" if extra.get("guard") else "promotion_refused", {"reason": why, **extra},
+              run_id=ctx.run_id)
+    ctx.flush()
+    raise PromotionRefused(why)
+
+
+def approve(run_id: str, sent_hash: str, approver: str, note: str = "") -> dict:
+    """The approve button. Idempotent: an already promoting/promoted run returns its current state."""
+    with run_lock(run_id):
+        ctx = RunContext.load(run_id)
+        if ctx.status in DONE:
+            return {"status": ctx.status, "already_decided": True, "promotion": ctx.result.get("promotion")}
+        if ctx.status != "awaiting_approval":
+            raise PromotionRefused(f"run {run_id} is '{ctx.status}', not awaiting approval")
+        art = ctx.final_artifacts()
+        stored = ctx.result.get("artifact_hash")
+        if art is None or not stored:
+            raise PromotionRefused("run has no checked artifacts to promote")
+        actual = artifact_hash(art, run_id)
+        if not sent_hash or sent_hash != stored or actual != stored:
+            raise PromotionRefused("the artifacts changed since they were shown for approval (hash mismatch); "
+                                   "reload the run page")
+        text = prod_text(art, run_id, ctx.request)
+        g = guards.check_pipeline_file(file_name(art), "analyst", text, target="prod")
+        if not g.allowed:
+            _refuse(ctx, f"prod file blocked by the guard: {g.reason}", guard=True, file=file_name(art))
+        if (why := name_collision(art.output_name)):
+            _refuse(ctx, why)
+        record_decision(run_id, "approve", approver, stored, note)
+        ctx.set_status("promoting", artifact_hash=stored, approver=approver[:100])
+        ctx.flush()
+    return _promote(ctx, art, text, stored)
+
+
+def _promote(ctx: RunContext, art, text: str, approved_hash: str) -> dict:
     prod = client("promoter")
     path = f"{config.PROD_ROOT}/analyst/{file_name(art)}"
-    prod.write_file(path, render(art, run_id, ctx.request, target_schema=PROD_SCHEMA))
-    ctx.set_status("promoting", prod_file=path)
-    ctx.flush()
-
-    pid = config.PROD_PIPELINE_ID
-    update_id = prod.w.pipelines.start_update(pipeline_id=pid,
-                                              refresh_selection=[f"{PROD_SCHEMA}.{art.output_name}"]).update_id
-    state = prod.wait_update(pid, update_id, timeout_s=1500)
     target = f"{config.CATALOG}.{PROD_SCHEMA}.{art.output_name}"
-    result = {"prod_file": path, "update_id": update_id, "state": state, "table": target}
-    if state != "COMPLETED":
+    result: dict = {"prod_file": path, "table": target, "artifact_hash": approved_hash}
+    written = False
+    try:
+        # Trusted check: the governance approval (promoter-only table) must be an approve for exactly these
+        # artifacts. agent_ops (where `art` came from) is writable by agent-sp, so it proves nothing by itself.
+        decision = trusted_decision(ctx.run_id)
+        if decision is None or decision[0] != "approve":
+            raise RuntimeError("no approve decision in governance.approvals for this run")
+        if not decision[1]:
+            raise RuntimeError("the governance approval has no artifact_hash (legacy approval); approve again")
+        if artifact_hash(art, ctx.run_id) != decision[1] or decision[1] != approved_hash:
+            raise RuntimeError("artifact hash does not match the governance approval; refusing to ship")
+        prod.write_file(path, text)
+        written = True
+        pid = config.PROD_PIPELINE_ID
+        update_id = prod.w.pipelines.start_update(pipeline_id=pid,
+                                                  refresh_selection=[f"{PROD_SCHEMA}.{art.output_name}"]).update_id
+        result["update_id"] = update_id
+        state = prod.wait_update(pid, update_id, timeout_s=1500)
+        result["state"] = state
+        if state != "COMPLETED":
+            raise RuntimeError(f"prod update {update_id} ended {state}")
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {str(e)[:400]}"
+        if written:
+            try:
+                prod.delete_file(path)
+                result["prod_file_removed"] = True
+            except Exception as de:
+                result["prod_file_removed"] = f"FAILED: {de}"[:300]
         ctx.result = {**ctx.result, "promotion": result}
-        ctx.set_status("promotion_failed", **result)
+        ctx.set_status("promote_failed", **result)
         ctx.flush()
-        return result
+        return {"status": "promote_failed", **result}
+
     if art.tags:
         pairs = ", ".join(f"'{k}' = '{v}'" for k, v in art.tags.items()
                           if k.replace("_", "").isalnum() and str(v).replace("_", "").replace("-", "").isalnum())
         if pairs:
             r = prod.sql(f"ALTER MATERIALIZED VIEW {target} SET TAGS ({pairs})", raise_on_error=False, max_rows=1)
             result["tags"] = "applied" if r.error is None else f"not applied: {r.error[:200]}"
-    result["rows"] = int(prod.scalar(f"SELECT count(*) FROM {target}") or 0)
+    try:
+        result["rows"] = int(prod.scalar(f"SELECT count(*) FROM {target}") or 0)
+    except Exception as e:
+        result["rows"] = f"count failed: {str(e)[:200]}"
     ctx.result = {**ctx.result, "promotion": result}
     ctx.set_status("promoted", **result)
     ctx.flush()
-    return result
+    return {"status": "promoted", **result}
 
 
-def reject(run_id: str) -> None:
-    ctx = RunContext.load(run_id)
+def reject(run_id: str, approver: str, note: str = "") -> dict:
+    with run_lock(run_id):
+        ctx = RunContext.load(run_id)
+        if ctx.status == "rejected":
+            return {"status": "rejected", "already_decided": True}
+        if ctx.status != "awaiting_approval":
+            raise StateError(run_id, ctx.status, "rejected")
+        record_decision(run_id, "reject", approver, ctx.result.get("artifact_hash"), note)
+        ctx.set_status("rejected", approver=approver[:100])
+        ctx.flush()
     art = ctx.final_artifacts()
-    if art:
+    if art:  # normally already gone (the slow tier removes its own draft)
         from agent.checker.slow import remove_dev_file
         remove_dev_file(art)
-    ctx.set_status("rejected")
-    ctx.flush()
+    return {"status": "rejected"}
 
 
 def rollback(run_id: str) -> dict:
-    ctx = RunContext.load(run_id)
-    if ctx.status != "promoted":
-        raise PermissionError(f"run {run_id} is '{ctx.status}', not promoted")
-    art = ctx.final_artifacts()
-    prod = client("promoter")
-    prod.delete_file(f"{config.PROD_ROOT}/analyst/{file_name(art)}")
-    update_id = prod.start_update(config.PROD_PIPELINE_ID)
-    state = prod.wait_update(config.PROD_PIPELINE_ID, update_id, timeout_s=1500)
-    ctx.set_status("rolled_back", update_id=update_id, state=state)
-    ctx.flush()
-    return {"update_id": update_id, "state": state}
+    with run_lock(run_id):
+        ctx = RunContext.load(run_id)
+        if ctx.status not in ("promoted", "promote_failed"):
+            raise StateError(run_id, ctx.status, "rolled_back")
+        art = ctx.final_artifacts()
+        prod = client("promoter")
+        path = f"{config.PROD_ROOT}/analyst/{file_name(art)}"
+        try:
+            prod.delete_file(path)
+            removed = True
+        except Exception:
+            removed = False  # promote_failed already removed it
+        out: dict = {"prod_file_removed": removed}
+        if ctx.status == "promoted":  # the dataset exists: an update drops it
+            update_id = prod.start_update(config.PROD_PIPELINE_ID)
+            out |= {"update_id": update_id,
+                    "state": prod.wait_update(config.PROD_PIPELINE_ID, update_id, timeout_s=1500)}
+        ctx.set_status("rolled_back", **out)
+        ctx.flush()
+        return {"status": "rolled_back", **out}

@@ -13,7 +13,7 @@ SPEC = RequestSpec.model_validate({
     "constraints": [
         {"kind": "rows_excluded", "predicate": "fare_amount <= 0"},
         {"kind": "nulls_kept", "column": "passenger_count"},
-        {"kind": "time_range", "column": "pickup_date", "start": "2024-01-01", "end": "2024-06-30"},
+        {"kind": "time_range", "column": "pickup_date", "start": "2024-01-01", "end": "2024-01-02"},  # fixture days
         {"kind": "value_range", "column": "median_fare", "min": 0},
         {"kind": "naming", "convention": "snake_case"},
     ],

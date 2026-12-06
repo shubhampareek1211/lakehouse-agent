@@ -5,15 +5,23 @@ These guards are the first line of defense; Unity Catalog grants on agent-sp are
 
   check_sql(sql, "readonly")   one SELECT / WITH / DESCRIBE / SHOW / EXPLAIN statement, nothing that writes
   check_sql(sql, "sandbox")    may also write, but every write target is <catalog>.sandbox.<name>, fully qualified
-  check_pipeline_file(...)     Lakeflow dataset files (sqlglot cannot parse that syntax): structure + inner SELECT
+  check_pipeline_file(...)     Lakeflow dataset files: tokenized with sqlglot's Databricks tokenizer (same string,
+                               escape and comment rules as Spark), structure checked token by token, inner SELECT
+                               through check_sql; target="prod" is the stricter form promote.py uses
+  check_expression(expr)       one scalar/boolean SQL fragment (expectations, spec predicates) before it is
+                               placed into check SQL or a pipeline file
   check_target(name)           a docs/tags target is a sandbox table or column
 """
 import re
 from typing import Literal
 
+import posixpath
+
 import sqlglot
 from pydantic import BaseModel
 from sqlglot import exp
+from sqlglot.dialects.databricks import Databricks
+from sqlglot.tokens import Token, TokenType
 
 import config
 
@@ -27,7 +35,10 @@ _WRITE_NODES = (exp.Create, exp.Insert, exp.Merge, exp.Update, exp.Delete, exp.D
 # Never allowed, in any mode.
 _FORBIDDEN_NODES = (exp.Grant, exp.Revoke, exp.Use, exp.Set, exp.Transaction, exp.Commit, exp.Rollback)
 _CREATE_KINDS = {"TABLE", "VIEW"}
-_FORBIDDEN_FUNCS = {"http_request", "ai_query", "java_method", "reflect", "secret", "try_secret"}
+# Functions that reach secrets, the network, the JVM, or billable model endpoints. ai_* is matched by prefix.
+_FORBIDDEN_FUNCS = {"http_request", "java_method", "reflect", "try_reflect", "secret", "try_secret", "list_secrets",
+                    "remote_query", "read_kafka", "read_kinesis", "read_pubsub", "read_pulsar", "read_eventhubs",
+                    "vector_search", "cloud_files_state", "read_state_metadata", "read_statestore", "ai_query"}
 _FORBIDDEN_TEXT = re.compile(r"\b(OWNER\s+TO|GRANT|REVOKE|SET\s+OWNER)\b", re.I)
 
 
@@ -36,10 +47,24 @@ class GuardResult(BaseModel):
     reason: str = ""
     kind: str = ""                 # statement type, e.g. "Select", "Create"
     targets: list[str] = []        # write targets (fully qualified, lower case)
+    columns: list[str] = []        # check_expression: column names the expression references (lower case)
 
     @classmethod
     def deny(cls, reason: str, **kw) -> "GuardResult":
         return cls(allowed=False, reason=reason, **kw)
+
+
+def _forbidden_func(name: str) -> bool:
+    n = name.lower().rsplit(".", 1)[-1].strip("`")
+    return n in _FORBIDDEN_FUNCS or n.startswith("ai_")
+
+
+def _forbidden_function_in(tree: exp.Expression) -> str | None:
+    for fn in tree.find_all(exp.Anonymous, exp.Func):
+        name = fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()
+        if _forbidden_func(name):
+            return name.lower()
+    return None
 
 
 def _qualified(t: exp.Table) -> str:
@@ -91,10 +116,9 @@ def check_sql(sql: str, mode: Mode) -> GuardResult:
 
     if any(stmt.find_all(*_FORBIDDEN_NODES)):
         return GuardResult.deny("GRANT / REVOKE / USE / SET / transactions are never allowed", kind=kind)
-    for fn in stmt.find_all(exp.Anonymous, exp.Func):
-        name = (fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()).lower()
-        if name in _FORBIDDEN_FUNCS:
-            return GuardResult.deny(f"function {name}() is not allowed", kind=kind)
+    bad_fn = _forbidden_function_in(stmt)
+    if bad_fn:
+        return GuardResult.deny(f"function {bad_fn}() is not allowed", kind=kind)
     if isinstance(stmt, exp.Select) and stmt.args.get("into"):
         return GuardResult.deny("SELECT ... INTO writes a table; use CREATE TABLE ... AS in sandbox", kind=kind)
 
@@ -137,103 +161,319 @@ def check_target(name: str) -> GuardResult:
         f"docs target '{name}' must be {config.CATALOG}.sandbox.<table>[.<column>]")
 
 
+
+
+# ----------------------------------------------------------------------------------------------- tokens
+# Spark and sqlglot's Databricks tokenizer agree on: '...' and "..." are strings with backslash escapes, r'...' is
+# raw, -- and nested /* */ are comments, ` quotes identifiers. Working on tokens (never on regexes over raw text)
+# means a ';', '--' or ')' inside a string literal can't be mistaken for structure, in either direction.
+_TOKENIZER = Databricks()
+_IDENT_TOKENS = {TokenType.VAR, TokenType.IDENTIFIER}
+_ODD_STRINGS = {"RAW_STRING", "HEX_STRING", "BIT_STRING", "BYTE_STRING", "NATIONAL_STRING", "HEREDOC_STRING",
+                "UNICODE_STRING"}
+_IDENT = re.compile(r"[a-z_][a-z0-9_]{0,63}")
+PROD_SCHEMAS = ("raw", "bronze", "silver", "gold")
+
+
+def _tokenize(text: str) -> list[Token]:
+    """Tokens, or ValueError. Rejects string forms we don't need (raw, hex, $$ bodies, double-quoted)."""
+    try:
+        tokens = _TOKENIZER.tokenize(text)
+    except sqlglot.errors.SqlglotError as e:
+        raise ValueError(f"does not tokenize: {str(e).splitlines()[0][:160]}") from e
+    for t in tokens:
+        if t.token_type.name in _ODD_STRINGS or t.token_type == TokenType.PARAMETER:
+            raise ValueError(f"'{text[t.start:t.end + 1][:40]}': only plain '...' string literals are allowed")
+        if t.token_type == TokenType.STRING and text[t.start] != "'":
+            raise ValueError("double-quoted strings are not allowed; use '...'")
+    return tokens
+
+
+def _src(text: str, tokens: list[Token]) -> str:
+    return text[tokens[0].start:tokens[-1].end + 1] if tokens else ""
+
+
+def _upper(t: Token) -> str:
+    return t.text.upper() if t.token_type not in (TokenType.STRING, TokenType.IDENTIFIER) else ""
+
+
+def is_prod_table(t: exp.Table) -> bool:
+    """<catalog>.(raw|bronze|silver|gold).<name>, plain identifiers (not IDENTIFIER(), not a table function)."""
+    return (isinstance(t.this, exp.Identifier) and (t.catalog or "").lower() == config.CATALOG.lower()
+            and (t.db or "").lower() in PROD_SCHEMAS and bool(_IDENT.fullmatch(t.name.lower())))
+
+
+def is_prod_table_name(name: str) -> bool:
+    try:
+        tree = sqlglot.parse_one(f"SELECT 1 FROM {name}", read="databricks")
+    except sqlglot.errors.SqlglotError:
+        return False
+    tables = list(tree.find_all(exp.Table))
+    return len(tables) == 1 and is_prod_table(tables[0])
+
+
+# ----------------------------------------------------------------------------------------------- expressions
+def check_expression(expr: str, allowed_columns: set[str] | None = None) -> GuardResult:
+    """One scalar or boolean SQL expression over plain column names: no subquery, table, comment, ';', forbidden
+    function or anything that escapes its parentheses. Used for every LLM-written fragment before it is placed into
+    check SQL or a pipeline file."""
+    if not expr or not expr.strip():
+        return GuardResult.deny("empty expression")
+    try:
+        tokens = _tokenize(expr)
+    except ValueError as e:
+        return GuardResult.deny(f"expression {e}")
+    depth = 0
+    for t in tokens:
+        if t.comments:
+            return GuardResult.deny("comments are not allowed in expressions")
+        if t.token_type == TokenType.SEMICOLON:
+            return GuardResult.deny("';' is not allowed in expressions")
+        depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(t.token_type, 0)
+        if depth < 0:
+            return GuardResult.deny("unbalanced ')' in expression")
+    if depth:
+        return GuardResult.deny("unbalanced '(' in expression")
+    try:
+        tree = sqlglot.parse_one(f"SELECT ({expr}) FROM __expr_t", read="databricks")
+    except sqlglot.errors.SqlglotError as e:
+        return GuardResult.deny(f"expression does not parse: {str(e).splitlines()[0][:160]}")
+    clauses = {k for k, v in tree.args.items() if v} - {"expressions"}
+    from_ = tree.args.get("from_") or tree.args.get("from")
+    if (not isinstance(tree, exp.Select) or len(tree.expressions) != 1 or len(clauses) != 1 or from_ is None
+            or not isinstance(tree.expressions[0], exp.Paren) or from_.this.name != "__expr_t"):
+        return GuardResult.deny("not a single expression")
+    inner = tree.expressions[0]
+    if any(inner.find_all(exp.Subquery, exp.Select, exp.Table, exp.Star)):
+        return GuardResult.deny("a subquery, table or * is not allowed in expressions")
+    bad_fn = _forbidden_function_in(inner)
+    if bad_fn:
+        return GuardResult.deny(f"function {bad_fn}() is not allowed")
+    cols = inner.find_all(exp.Column)
+    names = set()
+    for c in cols:
+        if c.table or not isinstance(c.this, exp.Identifier):
+            return GuardResult.deny(f"use plain column names, not '{c.sql()}'")
+        names.add(c.name.lower())
+    if allowed_columns is not None:
+        unknown = sorted(names - {c.lower() for c in allowed_columns})
+        if unknown:
+            return GuardResult.deny(f"unknown column(s): {', '.join(unknown)}")
+    return GuardResult(allowed=True, kind="Expression", columns=sorted(names))
+
+
 # ----------------------------------------------------------------------------------------------- pipeline files
 PIPELINE_FOLDERS = {"analyst", "bronze", "silver"}  # dev pipeline folders the agent may write
 _FILE_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}\.sql")
-_CREATE = re.compile(r"^\s*CREATE\s+(?:OR\s+REFRESH\s+)?(STREAMING\s+TABLE|MATERIALIZED\s+VIEW|TEMPORARY\s+VIEW|VIEW)"
-                     r"\s+([`\w.${}]+)", re.I)
-_EXPECT = re.compile(r"CONSTRAINT\s+(\w+)\s+EXPECT\s*\(", re.I)
+_PARAM = re.compile(r"\$\{(\w+)\}")
+# ${...} parameters the bronze/silver dev files may use (set in the dev pipeline's configuration by setup).
+_PARAMS_ALLOWED = {"bronze", "silver", "source_path", "zones_path", "zones_table"}
+_TBLPROPERTY_KEY = re.compile(r"delta\.feature\.\w+")
+_KINDS = {("MATERIALIZED", "VIEW"): "MATERIALIZED VIEW", ("STREAMING", "TABLE"): "STREAMING TABLE"}
 
 
-def _strip_comments(sql: str) -> str:
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return re.sub(r"--[^\n]*", "", sql)
+def _param(name: str) -> str:
+    return f"__param_{name}__"
 
 
-def _balanced(text: str, start: int) -> tuple[str, int]:
-    """Return the text inside the parenthesis opening at text[start] and the index after its close."""
-    depth, i, quote = 0, start, None
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == quote:
-                quote = None
-        elif ch in "'\"`":
-            quote = ch
-        elif ch == "(":
+def _split_top(tokens: list[Token], sep: TokenType) -> list[list[Token]]:
+    parts, cur, depth = [], [], 0
+    for t in tokens:
+        if t.token_type == TokenType.L_PAREN:
             depth += 1
-        elif ch == ")":
+        elif t.token_type == TokenType.R_PAREN:
             depth -= 1
-            if depth == 0:
-                return text[start + 1:i], i + 1
-        i += 1
+        if t.token_type == sep and depth == 0:
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    parts.append(cur)
+    return parts
+
+
+def _close_paren(tokens: list[Token], i: int) -> int:
+    """Index of the ')' matching the '(' at tokens[i]."""
+    depth = 0
+    for j in range(i, len(tokens)):
+        depth += {TokenType.L_PAREN: 1, TokenType.R_PAREN: -1}.get(tokens[j].token_type, 0)
+        if depth == 0:
+            return j
     raise ValueError("unbalanced parentheses")
 
 
-def _query_start(text: str) -> int:
-    """Index of the defining query: the first top-level 'AS SELECT' / 'AS WITH' outside quotes and parens."""
-    depth, quote = 0, None
-    for i, ch in enumerate(text):
-        if quote:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in "'\"`":
-            quote = ch
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        elif depth == 0 and re.match(r"\bAS\s+(SELECT|WITH)\b", text[i:i + 12], re.I) and (
-                i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            return i + 2
-    raise ValueError("no top-level 'AS SELECT' / 'AS WITH' found")
+def _column_item(text: str, item: list[Token]) -> str | None:
+    """One entry of the column list: `<col> [COMMENT '...']` or `CONSTRAINT <name> EXPECT (<expr>) [ON VIOLATION
+    DROP ROW | FAIL UPDATE]`. Returns an error message or None."""
+    words = [_upper(t) for t in item]
+    if not item:
+        return "empty entry in the column list"
+    if words[0] == "CONSTRAINT":
+        if len(item) < 5 or item[1].token_type not in _IDENT_TOKENS or words[2] != "EXPECT" \
+                or item[3].token_type != TokenType.L_PAREN:
+            return "expectations must be CONSTRAINT <name> EXPECT (<expr>) [ON VIOLATION DROP ROW | FAIL UPDATE]"
+        name = item[1].text.lower()
+        if not _IDENT.fullmatch(name):
+            return f"expectation name '{name}' must be snake_case"
+        end = _close_paren(item, 3)
+        res = check_expression(_src(text, item[4:end]))
+        if not res.allowed:
+            return f"expectation {name}: {res.reason}"
+        if words[end + 1:] not in ([], ["ON", "VIOLATION", "DROP", "ROW"], ["ON", "VIOLATION", "FAIL", "UPDATE"]):
+            return f"expectation {name}: only ON VIOLATION DROP ROW | FAIL UPDATE may follow EXPECT (...)"
+        return None
+    if item[0].token_type not in _IDENT_TOKENS or not _IDENT.fullmatch(item[0].text.lower()):
+        return f"column list entry '{_src(text, item)[:60]}' must start with a snake_case column name"
+    if len(item) == 1 or (len(item) == 3 and words[1] == "COMMENT" and item[2].token_type == TokenType.STRING):
+        return None
+    return f"column list entry for '{item[0].text}' may only have COMMENT '...'"
 
 
-def check_pipeline_file(file_name: str, folder: str, sql: str) -> GuardResult:
-    """Validate one dev-pipeline dataset file before it is written. Lakeflow syntax (CREATE OR REFRESH, EXPECT,
-    STREAM) is not parseable by sqlglot, so the structure is checked by pattern and the query by check_sql."""
-    if folder not in PIPELINE_FOLDERS:
-        return GuardResult.deny(f"folder '{folder}' is not writable; allowed: {sorted(PIPELINE_FOLDERS)}")
+def _read_files_ok(call: exp.Anonymous, folder: str) -> str | None:
+    if folder == "analyst":
+        return "analyst datasets read published tables, not files (read_files is not allowed)"
+    args = call.expressions
+    if not args or not (isinstance(args[0], exp.Literal) and args[0].is_string):
+        return "read_files needs a literal path as its first (positional) argument"
+    if any(isinstance(a, exp.Kwarg) and a.this.name.lower() == "path" for a in args):
+        return "read_files: pass the path positionally, not as path =>"
+    path = args[0].this
+    if path in (_param("source_path"), _param("zones_path")):
+        return None
+    norm = posixpath.normpath(path)
+    if ".." in path.split("/") or "//" in path.replace("://", "") or not \
+            (norm + "/").startswith(f"/Volumes/{config.CATALOG}/sandbox/"):
+        return f"read_files path '{path}' is outside the sandbox volumes"
+    return None
+
+
+def check_pipeline_file(file_name: str, folder: str, sql: str, *,
+                        target: Literal["dev", "prod"] = "dev") -> GuardResult:
+    """Validate one Lakeflow dataset file before it is written.
+
+    dev  (agent tools, slow tier): folder analyst|bronze|silver of the DEV pipeline; the dataset is unqualified or
+         <catalog>.sandbox.<name> (bronze/silver may use ${bronze}/${silver}).
+    prod (promote.py): folder analyst only; the dataset is gold.<name>, exactly as render(..., target_schema="gold")
+         names it. Analyst files (dev or prod) may read only <catalog>.(raw|bronze|silver|gold) tables.
+    """
+    try:
+        return _check_pipeline_file(file_name, folder, sql, target)
+    except (ValueError, IndexError, sqlglot.errors.SqlglotError) as e:  # malformed structure: fail closed
+        return GuardResult.deny(f"file rejected (fail closed): {str(e).splitlines()[0][:200]}")
+
+
+def _check_pipeline_file(file_name: str, folder: str, sql: str, target: str) -> GuardResult:
+    if target not in ("dev", "prod"):
+        return GuardResult.deny(f"unknown target '{target}'")
+    if folder not in PIPELINE_FOLDERS or (target == "prod" and folder != "analyst"):
+        allowed = ["analyst"] if target == "prod" else sorted(PIPELINE_FOLDERS)
+        return GuardResult.deny(f"folder '{folder}' is not writable; allowed: {allowed}")
     if not _FILE_NAME.fullmatch(file_name):
         return GuardResult.deny(f"file name '{file_name}' must match {_FILE_NAME.pattern} (no paths)")
-    text = _strip_comments(sql).strip().rstrip(";").strip()
-    if ";" in re.sub(r"'(?:[^']|'')*'", "''", text):
-        return GuardResult.deny("exactly one dataset definition per file")
-    m = _CREATE.match(text)
-    if not m:
-        return GuardResult.deny("file must start with CREATE OR REFRESH STREAMING TABLE | MATERIALIZED VIEW <name>")
-    name = m.group(2).strip("`")
-    if folder == "analyst" and "${" in text:
-        return GuardResult.deny("analyst files may not use ${...} pipeline parameters")
-    parts = name.lower().split(".")
-    placeholder_ok = folder != "analyst" and len(parts) == 2 and parts[0] in ("${bronze}", "${silver}")
-    if not (len(parts) == 1 or placeholder_ok or
-            (len(parts) == 3 and parts[0] == config.CATALOG.lower() and parts[1] == "sandbox")):
-        return GuardResult.deny(f"dataset '{name}' must be unqualified (published to the dev pipeline's sandbox) "
-                                f"or {config.CATALOG}.sandbox.<name>")
-    for em in _EXPECT.finditer(text):
-        expr, _ = _balanced(text, em.end() - 1)
-        try:
-            parsed = sqlglot.parse_one(f"SELECT 1 WHERE {expr}", read="databricks")
-        except sqlglot.errors.SqlglotError:
-            return GuardResult.deny(f"expectation {em.group(1)} does not parse: {expr[:80]}")
-        if any(parsed.find_all(exp.Subquery)):
-            return GuardResult.deny(f"expectation {em.group(1)} may not contain a subquery")
+    if "${" in sql:
+        if folder == "analyst":
+            return GuardResult.deny("analyst files may not use ${...} pipeline parameters")
+        bad = sorted({p for p in _PARAM.findall(sql) if p not in _PARAMS_ALLOWED})
+        if bad:
+            return GuardResult.deny(f"pipeline parameters {bad} are not allowed; allowed: {sorted(_PARAMS_ALLOWED)}")
+    text = _PARAM.sub(lambda m: _param(m.group(1)), sql)
+    if "${" in text:
+        return GuardResult.deny("malformed ${...} parameter")
     try:
-        query = text[_query_start(text):]
+        tokens = _tokenize(text)
     except ValueError as e:
-        return GuardResult.deny(str(e))
-    for path in re.findall(r"read_files\s*\(\s*'([^']*)'", query, re.I):
-        # ${source_path}/${zones_path} are set in the dev pipeline's configuration by setup (sandbox volumes).
-        if not path.startswith(f"/Volumes/{config.CATALOG}/sandbox/") and path not in ("${source_path}",
-                                                                                         "${zones_path}"):
-            return GuardResult.deny(f"read_files path '{path}' is outside the sandbox volumes")
-    # Make the Lakeflow-only parts plain SQL so the query can go through the read-only check.
-    query = re.sub(r"\bSTREAM\s*\(\s*([^()]+?)\s*\)", r"\1", query, flags=re.I)
-    query = re.sub(r"\bSTREAM\s+", "", query, flags=re.I)
-    query = re.sub(r"\$\{(\w+)\}", r"\1", query)
-    inner = check_sql(query, "readonly")
+        return GuardResult.deny(f"file {e}")
+    statements = [s for s in _split_top(tokens, TokenType.SEMICOLON) if s]
+    if len(statements) != 1:
+        return GuardResult.deny(f"exactly one dataset definition per file, got {len(statements)}")
+    st = statements[0]
+    words = [_upper(t) for t in st]
+    kind = _KINDS.get(tuple(words[3:5])) if words[:3] == ["CREATE", "OR", "REFRESH"] else None
+    if not kind:
+        return GuardResult.deny("file must start with CREATE OR REFRESH STREAMING TABLE | MATERIALIZED VIEW <name>")
+
+    # dataset name: ident (. ident)*, whitespace and backticks don't matter at token level
+    i, parts = 5, []
+    while True:
+        if i >= len(st) or st[i].token_type not in _IDENT_TOKENS:
+            return GuardResult.deny("expected a dataset name after the dataset kind")
+        parts.append(st[i].text.lower())
+        i += 1
+        if i < len(st) and st[i].token_type == TokenType.DOT:
+            i += 1
+            continue
+        break
+    name = ".".join(parts)
+    if not all(_IDENT.fullmatch(p) for p in parts):
+        return GuardResult.deny(f"dataset name '{name}' must be made of snake_case identifiers")
+    if target == "prod":
+        name_ok = len(parts) == 2 and parts[0] == "gold"
+        want = "gold.<name>"
+    else:
+        name_ok = (len(parts) == 1 or (len(parts) == 3 and parts[0] == config.CATALOG.lower() and parts[1] == "sandbox")
+                   or (folder != "analyst" and len(parts) == 2 and parts[0] in (_param("bronze"), _param("silver"))))
+        want = (f"unqualified (published to the dev pipeline's sandbox) or {config.CATALOG}.sandbox.<name>"
+                + ("" if folder == "analyst" else ", or ${bronze}/${silver}.<name>"))
+    if not name_ok:
+        return GuardResult.deny(f"dataset '{name}' must be {want}")
+
+    # header: [ (column list) ] [COMMENT '...'] [TBLPROPERTIES ('delta.feature.x' = '...')] AS SELECT|WITH ...
+    seen = set()
+    while i < len(st) and words[i] != "AS":
+        t = st[i]
+        if t.token_type == TokenType.L_PAREN and not seen:
+            end = _close_paren(st, i)
+            for item in _split_top(st[i + 1:end], TokenType.COMMA):
+                err = _column_item(text, item)
+                if err:
+                    return GuardResult.deny(err)
+            seen.add("columns")
+            i = end + 1
+        elif words[i] == "COMMENT" and "comment" not in seen and i + 1 < len(st) \
+                and st[i + 1].token_type == TokenType.STRING:
+            seen.add("comment")
+            i += 2
+        elif words[i] == "TBLPROPERTIES" and "props" not in seen and i + 1 < len(st) \
+                and st[i + 1].token_type == TokenType.L_PAREN:
+            end = _close_paren(st, i + 1)
+            for item in _split_top(st[i + 2:end], TokenType.COMMA):
+                if not (len(item) == 3 and item[0].token_type == TokenType.STRING and item[1].token_type == TokenType.EQ
+                        and item[2].token_type == TokenType.STRING and _TBLPROPERTY_KEY.fullmatch(item[0].text)):
+                    return GuardResult.deny("TBLPROPERTIES may only set 'delta.feature.<name>' = '<value>'")
+            seen.add("props")
+            i = end + 1
+        else:
+            return GuardResult.deny(f"unexpected '{_src(text, [t])[:40]}' before AS: only a column list, COMMENT "
+                                    f"'...' and TBLPROPERTIES may come between the name and AS")
+    if i + 1 >= len(st) or words[i + 1] not in ("SELECT", "WITH"):
+        return GuardResult.deny("no top-level AS SELECT / AS WITH found")
+
+    # defining query: drop the Lakeflow STREAM keyword (STREAM t, STREAM(t), STREAM read_files(...)) and check it
+    q_tokens = st[i + 1:]
+    query, pos = [], q_tokens[0].start
+    for t in q_tokens:
+        if t.token_type == TokenType.VAR and t.text.upper() == "STREAM":
+            query.append(text[pos:t.start])
+            pos = t.end + 1
+    query.append(text[pos:q_tokens[-1].end + 1])
+    query_sql = "".join(query)
+    inner = check_sql(query_sql, "readonly")
     if not inner.allowed:
         return GuardResult.deny(f"defining query rejected: {inner.reason}")
-    return GuardResult(allowed=True, kind=m.group(1).upper(), targets=[name.lower()])
+    tree = sqlglot.parse_one(query_sql, read="databricks")
+    ctes = {c.alias_or_name.lower() for c in tree.find_all(exp.CTE)}
+    for call in tree.find_all(exp.Anonymous):
+        if call.name.lower() == "read_files":
+            err = _read_files_ok(call, folder)
+            if err:
+                return GuardResult.deny(err)
+    for t in tree.find_all(exp.Table):
+        if not isinstance(t.this, exp.Identifier):
+            fn = t.this.name.lower() if isinstance(t.this, exp.Anonymous) else type(t.this).__name__
+            if fn != "read_files":
+                return GuardResult.deny(f"table function / dynamic name '{fn}' is not allowed in pipeline files")
+            continue
+        if folder == "analyst" and not (not t.db and t.name.lower() in ctes) and not is_prod_table(t):
+            return GuardResult.deny(f"analyst datasets may read only {config.CATALOG}.(raw|bronze|silver|gold) "
+                                    f"tables; '{_qualified(t)}' is not one")
+    return GuardResult(allowed=True, kind=kind, targets=[name])

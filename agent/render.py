@@ -8,7 +8,7 @@ import re
 
 from sqlglot import exp
 
-from agent.artifacts import BuildArtifacts
+from agent.artifacts import IDENT, BuildArtifacts
 
 _ACTION = {"warn": "", "drop": " ON VIOLATION DROP ROW", "fail": " ON VIOLATION FAIL UPDATE"}
 
@@ -18,10 +18,18 @@ def _lit(text: str) -> str:
 
 
 def _one_line(text: str, limit: int = 200) -> str:
-    return re.sub(r"\s+", " ", text).strip()[:limit]
+    return re.sub(r"\s+", " ", text).strip()[:limit]  # the request goes in a -- comment: one line only
 
 
 def render(art: BuildArtifacts, run_id: str, request: str, target_schema: str | None = None) -> str:
+    """Names go into the DDL unquoted, so they are re-checked here even though BuildArtifacts validates them (an
+    object built with model_construct or edited after validation must not reach a pipeline file). Comment text goes
+    through _lit (Spark string escaping: backslash, then quote)."""
+    names = [art.output_name, *art.column_comments, *(e.name for e in art.expectations)]
+    names += [target_schema] if target_schema else []
+    bad = [n for n in names if not IDENT.fullmatch(str(n))]
+    if bad or art.expectations and any(e.action not in _ACTION for e in art.expectations):
+        raise ValueError(f"refusing to render: not plain identifiers: {[str(b)[:60] for b in bad]}")
     name = f"{target_schema}.{art.output_name}" if target_schema else art.output_name
     items = [f"  {col} COMMENT {_lit(text)}" for col, text in art.column_comments.items() if text.strip()]
     items += [f"  CONSTRAINT {e.name} EXPECT ({e.expr}){_ACTION[e.action]}" for e in art.expectations]

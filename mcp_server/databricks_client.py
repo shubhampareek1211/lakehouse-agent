@@ -36,7 +36,13 @@ class SqlError(RuntimeError):
 
 class DatabricksClient:
     def __init__(self, identity: str = "agent"):
-        creds = config.agent_identity() if identity == "agent" else config.promoter_identity()
+        # Strict: an unknown value must never fall through to the more privileged promoter identity.
+        if identity == "agent":
+            creds = config.agent_identity()
+        elif identity == "promoter":
+            creds = config.promoter_identity()
+        else:
+            raise ValueError(f"identity must be 'agent' or 'promoter', got {identity!r}")
         self.w = WorkspaceClient(**creds, auth_type="oauth-m2m")
         self.identity = identity
         self.usage = {"sql_statements": 0, "sql_seconds": 0.0, "pipeline_seconds": 0.0}

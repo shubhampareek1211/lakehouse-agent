@@ -42,6 +42,12 @@ CURRENT_VIEWS = {  # view -> (table, id column)
     "approvals_current": ("approvals", "run_id"),
     "injected_faults_current": ("injected_faults", "fault_id"),
 }
+# governance: human decisions. Only promoter-sp (and the admin) can write here, so agent-sp, which has MODIFY on
+# agent_ops and could therefore even switch off delta.appendOnly there, cannot forge or alter an approval.
+GOVERNANCE_TABLES = {
+    "approvals": "run_id STRING, ts TIMESTAMP, decision STRING, approver STRING, artifact_hash STRING, "
+                 "payload STRING",
+}
 FOLDERS = [f"{root}/{sub}" for root in (config.DEV_ROOT, config.PROD_ROOT)
            for sub in ("bronze", "silver", "gold", "analyst")]
 
@@ -61,6 +67,14 @@ def setup(w) -> None:
         order = "seq DESC, ts DESC" if "seq" in AGENT_OPS_TABLES[table] else "ts DESC"
         run_sql(w, f"CREATE OR REPLACE VIEW {C}.agent_ops.{view} AS SELECT * FROM {C}.agent_ops.{table} "
                    f"QUALIFY row_number() OVER (PARTITION BY {key} ORDER BY {order}) = 1")
+    print("governance tables (append-only, promoter-sp writes)")
+    run_sql(w, f"CREATE SCHEMA IF NOT EXISTS {C}.governance COMMENT 'Human approval decisions. Written only by "
+               f"promoter-sp; read by the app.'")
+    for t, cols in GOVERNANCE_TABLES.items():
+        run_sql(w, f"CREATE TABLE IF NOT EXISTS {C}.governance.{t} ({cols}) "
+                   f"TBLPROPERTIES ('delta.appendOnly' = 'true')")
+    run_sql(w, f"CREATE OR REPLACE VIEW {C}.governance.approvals_current AS SELECT * FROM {C}.governance.approvals "
+               f"QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY ts DESC) = 1")
     print("Workspace folders")
     for f in FOLDERS:
         w.workspace.mkdirs(f)
@@ -95,12 +109,19 @@ def grants(w) -> None:
         run_sql(w, f"GRANT USE SCHEMA, SELECT, MODIFY ON SCHEMA {C}.agent_ops TO `{sp}`")
     # agent-sp: the only writable schemas are sandbox and agent_ops.
     run_sql(w, f"GRANT ALL PRIVILEGES ON SCHEMA {C}.sandbox TO `{agent}`")
-    run_sql(w, f"GRANT ALL PRIVILEGES ON SCHEMA {C}.agent_ops TO `{agent}`")
-    # promoter-sp: may create and refresh prod datasets (prod pipeline runs as it) and read sandbox artifacts.
+    # agent_ops: read + insert only (granted above). No ALL PRIVILEGES: that would let agent-sp ALTER the tables,
+    # e.g. switch off delta.appendOnly. (Independent review, 12/6.)
+    run_sql(w, f"REVOKE ALL PRIVILEGES ON SCHEMA {C}.agent_ops FROM `{agent}`")
+    run_sql(w, f"GRANT USE SCHEMA, SELECT, MODIFY ON SCHEMA {C}.agent_ops TO `{agent}`")
+    # promoter-sp: may create and refresh prod datasets (prod pipeline runs as it). It must NOT read sandbox: a
+    # promoted gold table could otherwise depend on agent-writable data (independent review, 12/6).
     for s in ("bronze", "silver", "gold"):
         run_sql(w, f"GRANT USE SCHEMA, SELECT, MODIFY, CREATE TABLE, CREATE MATERIALIZED VIEW "
                    f"ON SCHEMA {C}.{s} TO `{promoter}`")
-    run_sql(w, f"GRANT USE SCHEMA, SELECT ON SCHEMA {C}.sandbox TO `{promoter}`")
+    run_sql(w, f"REVOKE ALL PRIVILEGES ON SCHEMA {C}.sandbox FROM `{promoter}`")
+    # governance: promoter-sp writes, agent-sp only reads.
+    run_sql(w, f"GRANT USE SCHEMA, SELECT, MODIFY ON SCHEMA {C}.governance TO `{promoter}`")
+    run_sql(w, f"GRANT USE SCHEMA, SELECT ON SCHEMA {C}.governance TO `{agent}`")
     # The human admin: read-only on everything the project creates. Pipeline tables are owned by the SPs they run
     # as, so without this the admin cannot query or browse them.
     me = w.current_user.me().user_name
