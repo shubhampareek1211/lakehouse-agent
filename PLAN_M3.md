@@ -10,7 +10,7 @@ Base commit: `0d7998f`. Demo: Thu 12/10.
 | T1 | Cleanup: reject `build_1206_211304_22d696`, push commits, fill `config/prices.yaml` | human + orchestrator | waiting on human |
 | T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | assigned |
 | T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | assigned |
-| T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | assigned |
+| T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | done, merged `01ba169` |
 | T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | after T2-T4 |
 
 ## Rules for every subagent
@@ -169,3 +169,6 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
   branched from `37d458c`. Status: running.
 - 12/6 ~17:40: all three stopped on the account usage limit (uncommitted work kept in each worktree; every change
   so far is inside the agent's own files). 17:53: all three resumed where they stopped, told to commit first.
+- 12/6 18:0x: T4 done (branch `aa9fdf4`): reviewed (only owned files; secrets only via pipes), merged as `01ba169`,
+  274 tests pass. Worktree base check: all three branches sit on `37d458c` (the tool started them at origin/main
+  `e6ed10f`; each agent fast-forwarded before changing anything). Added `.claude/` to .gitignore.
