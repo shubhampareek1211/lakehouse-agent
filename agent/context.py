@@ -33,12 +33,16 @@ def _now() -> str:
 
 
 # Allowed status transitions (brief §6). Anything else is a bug or a race and raises StateError.
+# Ops runs have no spec to confirm, so they get their own working status ('investigating') instead of 'building'
+# (created -> building would let a build skip confirmation), and end in 'resolved' (fixed in dev, nothing promoted).
 TRANSITIONS: dict[str, set[str]] = {
-    "created": {"awaiting_spec_confirmation", "spec_confirmed", "answered", "answered_unverified", "failed"},
+    "created": {"awaiting_spec_confirmation", "spec_confirmed", "answered", "answered_unverified", "investigating",
+                "failed"},
     "awaiting_spec_confirmation": {"spec_confirmed"},
     "spec_confirmed": {"spec_confirmed", "building"},
     "building": {"awaiting_approval", "escalated", "failed"},
-    "awaiting_approval": {"promoting", "rejected"},
+    "investigating": {"awaiting_approval", "escalated", "failed"},
+    "awaiting_approval": {"promoting", "rejected", "resolved"},
     "promoting": {"promoted", "promote_failed"},
     "promoted": {"rolled_back"},
     "promote_failed": {"rolled_back"},

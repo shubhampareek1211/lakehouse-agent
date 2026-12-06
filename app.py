@@ -11,6 +11,11 @@ API:    POST /api/spec                 extract a typed spec from a request (pass
         POST /api/runs/{id}/approve | /reject | /rollback
                                        human decision (APPROVE_PASSCODE, separate from the run passcode); approve
                                        must send the artifact_hash it was shown and promotes to prod
+        POST /api/ops/inject | /reset  fault injection into DEV source data / undo it (APPROVE_PASSCODE; billable dev
+                                       pipeline updates)
+        GET  /api/ops/status           active faults + dev pipeline status (no passcode, cached)
+        GET  /api/ops/run              SSE: an ops investigation (stream ticket, purpose "ops")
+        POST /api/ops/runs/{id}/approve | /reject   ops decision (APPROVE_PASSCODE): resolved in dev, nothing to prod
 Run states move only along agent.context.TRANSITIONS; a request that doesn't fit the current state gets 409.
 """
 import asyncio
@@ -252,7 +257,7 @@ class TicketRequest(BaseModel):
 
 @app.post("/api/stream-ticket")
 async def api_stream_ticket(body: TicketRequest):
-    if not (body.purpose == "explore" or re.fullmatch(r"build:[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}", body.purpose)):
+    if not (body.purpose in ("explore", "ops") or re.fullmatch(r"build:[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}", body.purpose)):
         raise HTTPException(400, "unknown purpose")
     _check_live(body.passcode)
     now = time.monotonic()
@@ -421,6 +426,110 @@ async def api_rollback(run_id: str, body: Decision):
     from agent.context import StateError
     try:
         return await asyncio.to_thread(promote.rollback, run_id)
+    except StateError as e:
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
+
+
+# ------------------------------------------------------------------------------------------------- ops
+class FaultRequest(BaseModel):
+    fault_type: str
+    seed: int = 0
+    passcode: str | None = None
+
+
+class OpsReset(BaseModel):
+    passcode: str | None = None
+
+
+def _check_ops_write(passcode: str | None) -> None:
+    """Injecting and resetting start billable dev pipeline updates: approval passcode, and the kill switch."""
+    _check_approver(passcode)
+    if config.KILL_SWITCH:
+        raise HTTPException(503, "Live runs are switched off.")
+
+
+@app.post("/api/ops/inject")
+async def api_ops_inject(body: FaultRequest):
+    _check_ops_write(body.passcode)
+    from agent import faults
+    if body.fault_type not in faults.FAULT_TYPES:
+        raise HTTPException(400, f"fault_type must be one of {', '.join(faults.FAULT_TYPES)}")
+    try:
+        return await asyncio.to_thread(faults.inject, body.fault_type, seed=int(body.seed))
+    except faults.FaultError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/ops/reset")
+async def api_ops_reset(body: OpsReset):
+    _check_ops_write(body.passcode)
+    from agent import faults
+    try:
+        return await asyncio.to_thread(faults.reset)
+    except faults.FaultError as e:
+        raise HTTPException(409, str(e))
+
+
+DEV_STATUS_TTL_S = 10
+_dev_status: dict = {}
+
+
+def _dev_pipeline_status() -> dict:
+    """Pipelines REST API (does not wake the SQL warehouse), cached a few seconds against page polling."""
+    now = time.monotonic()
+    if _dev_status.get("at", -1e9) + DEV_STATUS_TTL_S > now:
+        return _dev_status["value"]
+    from mcp_server.tools.pipelines import get_pipeline_status
+    try:
+        s = get_pipeline_status.__wrapped__("dev")
+        value = {"state": s.state, "updates": [u.model_dump() for u in s.updates[:3]], "last_error": s.last_error}
+    except Exception as e:
+        value = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+    _dev_status.update(at=now, value=value)
+    return value
+
+
+@app.get("/api/ops/status")
+async def api_ops_status():
+    from agent import faults
+    try:  # the warehouse query is cached like History (until this process writes, or 30 min); errors are not cached
+        view: dict = {"faults": await asyncio.to_thread(_cached, "ops:faults", faults.active_faults)}
+    except Exception as e:
+        view = {"faults": [], "faults_error": f"could not read faults: {type(e).__name__}"}
+    return {**view, "fault_types": list(faults.FAULT_TYPES), "dev": await asyncio.to_thread(_dev_pipeline_status)}
+
+
+@app.get("/api/ops/run")
+async def api_ops_run(ticket: str | None = None, request: str = "", critic: bool = True):
+    _use_ticket(ticket, "ops")
+    from agent.orchestrator import run_ops
+
+    async def work(emit):
+        await run_ops(request[:2000], emit=emit, use_critic=critic)
+    return _sse(work)
+
+
+@app.post("/api/ops/runs/{run_id}/approve")
+async def api_ops_approve(run_id: str, body: Approval):
+    _check_approver(body.passcode)
+    from agent import promote
+    try:
+        return await asyncio.to_thread(promote.approve_ops, run_id, body.artifact_hash, body.approver, body.note)
+    except PermissionError as e:  # PromotionRefused: wrong mode/state, hash mismatch
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
+
+
+@app.post("/api/ops/runs/{run_id}/reject")
+async def api_ops_reject(run_id: str, body: Decision):
+    _check_approver(body.passcode)
+    from agent import promote
+    from agent.context import StateError
+    try:
+        return await asyncio.to_thread(promote.reject_ops, run_id, body.approver, body.note)
     except StateError as e:
         raise HTTPException(409, str(e))
     except KeyError:
