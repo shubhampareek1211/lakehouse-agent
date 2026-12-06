@@ -165,4 +165,7 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
 
 ## Log
 
-- 12/6: plan written; T2, T3, T4 assigned to subagents (worktrees, branches based on `0d7998f`).
+- 12/6: plan written (`37d458c`); T2 ops, T3 evals, T4 deploy started in parallel, each in its own git worktree
+  branched from `37d458c`. Status: running.
+- 12/6 ~17:40: all three stopped on the account usage limit (uncommitted work kept in each worktree; every change
+  so far is inside the agent's own files). 17:53: all three resumed where they stopped, told to commit first.

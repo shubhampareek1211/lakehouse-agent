@@ -6,3 +6,6 @@ __pycache__/
 data/
 logs/
 .DS_Store
+
+# agent worktrees and local Claude state
+.claude/
