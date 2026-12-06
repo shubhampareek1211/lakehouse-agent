@@ -154,7 +154,9 @@ def agent(monkeypatch):
 
 
 def test_inject_uploads_a_fault_file_records_ground_truth_and_starts_a_dev_update(agent):
+    assert faults.FAULT_TYPES == ("schema_drift", "type_change", "duplicate_file", "null_spike", "bad_join_key")
     row = faults.inject("null_spike", seed=2, rows=500)
+    assert row["fault_type"] == "null_spike"  # eval contract: the returned dict names the fault type
     path = row["file"]
     name = path.rsplit("/", 1)[-1]
     assert path.startswith(faults.source_dir() + "/") and re.fullmatch(r"fault_[0-9a-f]{8}\.parquet", name)

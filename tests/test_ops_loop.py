@@ -102,6 +102,9 @@ def test_ops_run_reaches_awaiting_approval_with_the_contract_diagnosis(db, loop)
     stored = [r for r in db.tables["artifacts"] if r["kind"] == "ops"]
     assert len(stored) == 1 and json.loads(stored[0]["payload"])["patch"] == PATCH
     assert ctx.request.startswith("Something looks wrong")  # the default request when none is given
+    # eval contract (ops_fix_green): the final round's ops prechecks and dev checks are in ctx.checks[ctx.round]
+    final = {c.name for c in ctx.checks[ctx.round]}
+    assert {"ops_diagnosis_matches_evidence", "ops_zone_ids_known"} <= final
 
 
 def test_failed_precheck_costs_a_round_and_feeds_back(db, loop):
