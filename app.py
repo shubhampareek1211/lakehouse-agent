@@ -174,7 +174,9 @@ async def explore_page(request: Request):
 
 @app.get("/ops", response_class=HTMLResponse)
 async def ops_page(request: Request):
-    return _page(request, "ops.html")
+    from agent.faults import FAULT_TYPES
+    from agent.ops import DEFAULT_REQUEST
+    return _page(request, "ops.html", fault_types=FAULT_TYPES, ops_request=DEFAULT_REQUEST)
 
 
 @app.get("/history", response_class=HTMLResponse)
