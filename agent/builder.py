@@ -68,7 +68,8 @@ Return ONLY a JSON object with these fields:
 - expectations: "drop" and "fail" rules must hold on every output row; use "warn" for soft rules.
 - tags: e.g. {{"domain": "mobility", "built_by": "lakehouse-agent"}} (keys [a-z0-9_], plain values).
 - notes: assumptions, and anything suspicious you saw in the data or metadata.
-Use Databricks SQL (median(), percentile_approx(), count_if(), date_trunc()). Never write to bronze/silver/gold.
+Use Databricks SQL (median(), percentile_approx(), count_if(), date_trunc()). Never write to bronze/silver/gold;
+run_sql_sandbox may only create <catalog>.sandbox.tmp_<name> tables (no comments/properties), and you rarely need it.
 Compute every derived column exactly as the spec's `definitions` say: the analyst confirmed them.
 When you get checker or reviewer feedback (a fix round), do NOT rediscover the tables: start from your previous
 attempt, change only what failed, verify with at most 2 tool calls, and answer.
@@ -81,6 +82,9 @@ Use at most 6 tool calls in total: plan one or two queries that compute everythi
 Return ONLY a JSON object: {{"answer": "<2-4 sentences with the key numbers>", "evidence_sql": "<ONE SELECT whose
 result contains every number in the answer>", "numbers": [<the key numbers, as numbers>], "caveats": "<data limits,
 e.g. stray dates or nulls>"}}. If the data cannot answer the question, say so in answer and leave numbers empty.
+Code re-runs evidence_sql and checks EVERY number written in your answer against its result: the query must read
+the prod tables (<catalog>.raw|bronze|silver|gold), return at most a few rows, and include each number you state
+(counts, shares, averages) as a column, rounded the way you write it.
 {UNTRUSTED}"""
 
 

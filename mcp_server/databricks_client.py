@@ -34,6 +34,16 @@ class SqlError(RuntimeError):
     pass
 
 
+# Bumped on every statement that may write (anything but SELECT/WITH/DESCRIBE/SHOW/EXPLAIN). The app's history cache
+# is valid while this is unchanged, so viewers polling History never wake the warehouse between runs.
+_READ_WORDS = ("SELECT", "WITH", "DESCRIBE", "SHOW", "EXPLAIN")
+_write_generation = 0
+
+
+def write_generation() -> int:
+    return _write_generation
+
+
 class DatabricksClient:
     def __init__(self, identity: str = "agent"):
         # Strict: an unknown value must never fall through to the more privileged promoter identity.
@@ -51,6 +61,9 @@ class DatabricksClient:
     # ------------------------------------------------------------------------------------------------ SQL
     def sql(self, statement: str, params: dict[str, Any] | None = None, max_rows: int = config.MAX_RESULT_ROWS,
             timeout_s: float = 300, raise_on_error: bool = True) -> QueryResult:
+        global _write_generation
+        if not statement.lstrip().upper().startswith(_READ_WORDS):
+            _write_generation += 1
         t0 = time.monotonic()
         plist = [StatementParameterListItem(name=k, value=None if v is None else str(v)) for k, v in
                  (params or {}).items()]

@@ -111,6 +111,7 @@ def search_tables(query: str) -> SearchResult:
         LEFT JOIN {c}.information_schema.columns col
           ON col.table_schema = t.table_schema AND col.table_name = t.table_name
         WHERE t.table_schema IN ({_searchable()}) AND t.table_name NOT LIKE '\\_scratch\\_%' AND t.table_name NOT LIKE '\\_\\_%'
+          AND t.table_name NOT LIKE 'tmp\\_%'
         GROUP BY ALL
         HAVING lower(t.table_name) LIKE :q OR lower(coalesce(t.comment, '')) LIKE :q OR size(cols) > 0
         ORDER BY t.table_schema, t.table_name""", {"q": like}, max_rows=25)

@@ -18,7 +18,10 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 import uvicorn
@@ -245,15 +248,46 @@ async def api_explore(q: str, passcode: str | None = None):
     return _sse(work)
 
 
+# History/replay are public and must not keep the serverless warehouse awake (review item 8): responses are cached
+# until this process writes anything (write_generation changes), or for CACHE_MAX_AGE_S at most (writes from other
+# processes, e.g. scripts). Malformed run ids are rejected without a query; "not found" is cached too.
+CACHE_MAX_AGE_S = 1800
+_cache: "OrderedDict[str, tuple[int, float, int, object]]" = OrderedDict()
+RUN_ID = re.compile(r"[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}")
+
+
+def _cached(key: str, compute):
+    from mcp_server.databricks_client import write_generation
+    gen, now = write_generation(), time.monotonic()
+    hit = _cache.get(key)
+    if hit and hit[0] == gen and now - hit[1] < CACHE_MAX_AGE_S:
+        _cache.move_to_end(key)
+        status, value = hit[2], hit[3]
+    else:
+        try:
+            status, value = 200, compute()
+        except HTTPException as e:
+            status, value = e.status_code, e.detail
+        _cache[key] = (gen, now, status, value)
+        while len(_cache) > 500:
+            _cache.popitem(last=False)
+    if status != 200:
+        raise HTTPException(status, value)
+    return value
+
+
 @app.get("/api/runs")
 async def api_runs(limit: int = 50):
     from agent.orchestrator import history
-    return await asyncio.to_thread(history, min(limit, 200))
+    limit = max(1, min(limit, 200))
+    return await asyncio.to_thread(_cached, f"runs:{limit}", lambda: history(limit))
 
 
 @app.get("/api/runs/{run_id}")
 async def api_run(run_id: str):
     from mcp_server.databricks_client import client
+    if not RUN_ID.fullmatch(run_id):
+        raise HTTPException(404, "run not found")
 
     def load():
         db, p = client(), {"r": run_id}
@@ -274,7 +308,7 @@ async def api_run(run_id: str):
                 "statuses": [{"seq": int(s), "ts": ts, "status": st} for s, ts, st in status_rows],
                 "decision": ({"decision": decision[0][0], "approver": decision[0][1], "ts": decision[0][2]}
                              if decision else None)}
-    return await asyncio.to_thread(load)
+    return await asyncio.to_thread(_cached, f"run:{run_id}", load)
 
 
 def _approval_view(db, run_id: str, summary: dict) -> dict:

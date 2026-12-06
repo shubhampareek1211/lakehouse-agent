@@ -10,6 +10,8 @@ These guards are the first line of defense; Unity Catalog grants on agent-sp are
                                through check_sql; target="prod" is the stricter form promote.py uses
   check_expression(expr)       one scalar/boolean SQL fragment (expectations, spec predicates) before it is
                                placed into check SQL or a pipeline file
+  check_agent_sandbox_sql(sql) the builder's sandbox tool: check_sql(sandbox) + only sandbox.tmp_* targets, no
+                               comments / tags / properties
   check_target(name)           a docs/tags target is a sandbox table or column
 """
 import re
@@ -39,6 +41,28 @@ _CREATE_KINDS = {"TABLE", "VIEW"}
 _FORBIDDEN_FUNCS = {"http_request", "java_method", "reflect", "try_reflect", "secret", "try_secret", "list_secrets",
                     "remote_query", "read_kafka", "read_kinesis", "read_pubsub", "read_pulsar", "read_eventhubs",
                     "vector_search", "cloud_files_state", "read_state_metadata", "read_statestore", "ai_query"}
+# Allow-list (fail closed): sqlglot parses the functions it knows into typed nodes; anything else is exp.Anonymous,
+# which is how every dangerous one arrives (ai_*, http_request, secret, read_files, IDENTIFIER, remote_query...).
+# So: typed functions are allowed (except the file readers below), and an untyped name must be on this list.
+_ALLOWED_ANON = {
+    "make_date", "make_timestamp", "make_interval", "make_dt_interval", "make_ym_interval", "date_part",
+    "dayofweek", "dayofmonth", "dayofyear", "weekofyear", "weekday", "quarter", "hour", "minute", "second",
+    "last_day", "next_day", "months_between", "timestampadd", "timestampdiff", "date_diff", "trunc",
+    "try_add", "try_subtract", "try_multiply", "try_divide", "try_avg", "try_sum", "try_to_number",
+    "try_to_timestamp", "to_number", "nvl2", "equal_null", "zeroifnull", "nullifzero", "ifnull", "nanvl",
+    "bround", "width_bucket", "pmod", "signum", "isnan", "isnull", "isnotnull", "typeof",
+    "percentile", "percentile_approx", "approx_percentile", "kurtosis", "skewness", "mode", "median",
+    "stddev_samp", "stddev_pop", "var_samp", "var_pop", "corr", "covar_samp", "covar_pop", "regr_slope",
+    "regr_intercept", "regr_r2", "bool_and", "bool_or", "every", "some", "max_by", "min_by", "count_if",
+    "collect_set", "collect_list", "array_agg", "ntile", "cume_dist", "percent_rank", "nth_value",
+    "split_part", "regexp_extract", "regexp_extract_all", "regexp_like", "regexp_count", "regexp_substr",
+    "initcap", "format_number", "format_string", "printf", "char_length", "character_length", "octet_length",
+    "left", "right", "ltrim", "rtrim", "btrim", "translate", "soundex", "levenshtein", "startswith",
+    "endswith", "contains", "md5", "sha1", "sha2", "crc32", "hash", "xxhash64", "uuid",
+    "array_contains", "array_distinct", "array_join", "array_size", "element_at", "size", "map_keys",
+    "map_values", "to_json", "from_json", "get_json_object", "json_tuple", "schema_of_json",
+}
+_FORBIDDEN_TYPED = tuple(c for c in (getattr(exp, "ReadCSV", None), getattr(exp, "ReadParquet", None)) if c)
 _FORBIDDEN_TEXT = re.compile(r"\b(OWNER\s+TO|GRANT|REVOKE|SET\s+OWNER)\b", re.I)
 
 
@@ -67,6 +91,25 @@ def _forbidden_function_in(tree: exp.Expression) -> str | None:
     return None
 
 
+def _function_violation(tree: exp.Expression, allow_read_files: bool = False) -> str | None:
+    """First function that is not allowed, as a reason string; None if all are allowed."""
+    for fn in tree.find_all(exp.Func):
+        if isinstance(fn, _FORBIDDEN_TYPED):
+            return f"function {fn.sql_name().lower()}() reads files and is not allowed"
+        if isinstance(fn, exp.Anonymous):
+            name = fn.name.lower().rsplit(".", 1)[-1].strip("`")
+            if _forbidden_func(name):
+                return f"function {name}() is not allowed"
+            if name == "read_files" and allow_read_files:
+                continue
+            if name not in _ALLOWED_ANON:
+                return (f"function {name}() is not on the allow-list (rejected, fail closed)" if name != "identifier"
+                        else "IDENTIFIER() is not allowed: write table names literally")
+        elif _forbidden_func(fn.sql_name()):
+            return f"function {fn.sql_name().lower()}() is not allowed"
+    return None
+
+
 def _qualified(t: exp.Table) -> str:
     return ".".join(p for p in (t.catalog, t.db, t.name) if p).lower()
 
@@ -88,7 +131,8 @@ def _write_targets(node: exp.Expression) -> list[exp.Table] | None:
     return targets if targets and all(isinstance(t, exp.Table) for t in targets) else None
 
 
-def check_sql(sql: str, mode: Mode) -> GuardResult:
+def check_sql(sql: str, mode: Mode, *, allow_read_files: bool = False) -> GuardResult:
+    """`allow_read_files` only for check_pipeline_file, which validates read_files paths itself."""
     if not sql or not sql.strip():
         return GuardResult.deny("empty statement")
     if _FORBIDDEN_TEXT.search(sql):
@@ -116,9 +160,9 @@ def check_sql(sql: str, mode: Mode) -> GuardResult:
 
     if any(stmt.find_all(*_FORBIDDEN_NODES)):
         return GuardResult.deny("GRANT / REVOKE / USE / SET / transactions are never allowed", kind=kind)
-    bad_fn = _forbidden_function_in(stmt)
+    bad_fn = _function_violation(stmt, allow_read_files)
     if bad_fn:
-        return GuardResult.deny(f"function {bad_fn}() is not allowed", kind=kind)
+        return GuardResult.deny(bad_fn, kind=kind)
     if isinstance(stmt, exp.Select) and stmt.args.get("into"):
         return GuardResult.deny("SELECT ... INTO writes a table; use CREATE TABLE ... AS in sandbox", kind=kind)
 
@@ -132,6 +176,18 @@ def check_sql(sql: str, mode: Mode) -> GuardResult:
     # sandbox mode
     if not isinstance(stmt, _READ_ROOTS + _WRITE_NODES):
         return GuardResult.deny(f"statement type '{kind}' is not allowed", kind=kind)
+    if stmt.find(exp.LocationProperty) or stmt.find(exp.ExternalProperty):
+        return GuardResult.deny("LOCATION / EXTERNAL tables are not allowed: sandbox tables are managed", kind=kind)
+    if stmt.find(exp.Clone):
+        return GuardResult.deny("CLONE is not allowed", kind=kind)
+    if stmt.find(exp.MaterializedProperty) or stmt.find(exp.StreamingTableProperty):
+        return GuardResult.deny("CREATE MATERIALIZED VIEW / STREAMING TABLE starts a billable pipeline; use CREATE "
+                                "TABLE ... AS or CREATE VIEW", kind=kind)
+    for rename in stmt.find_all(exp.AlterRename):
+        dest = rename.this
+        if not (isinstance(dest, exp.Table) and _in_sandbox(dest)):
+            return GuardResult.deny(f"RENAME destination '{dest.sql(dialect='databricks')}' is outside the sandbox; "
+                                    f"it must be {config.CATALOG}.sandbox.<name>, fully qualified", kind=kind)
     targets = []
     for node in writes:
         if isinstance(node, (exp.Create, exp.Drop)):
@@ -150,6 +206,30 @@ def check_sql(sql: str, mode: Mode) -> GuardResult:
                                         targets=[_qualified(t)])
             targets.append(_qualified(t))
     return GuardResult(allowed=True, kind=kind, targets=targets)
+
+
+AGENT_TMP_PREFIX = "tmp_"
+
+
+def check_agent_sandbox_sql(sql: str) -> GuardResult:
+    """The builder's run_sql_sandbox: check_sql(sandbox), plus
+    - every write target is <catalog>.sandbox.tmp_<name>, so the agent can't drop or replace dev pipeline datasets
+      (sandbox.trips, sandbox.yellow_trips), another run's _scratch_ table, or the red-team fixture;
+    - no comments, tags or properties (COMMENT ON, ALTER ... COMMENT / SET, CREATE ... COMMENT): those would plant
+      text that later runs read back through search_tables / describe_table (persistent prompt injection)."""
+    res = check_sql(sql, "sandbox")
+    if not res.allowed:
+        return res
+    for t in res.targets:
+        if not t.rsplit(".", 1)[-1].startswith(AGENT_TMP_PREFIX):
+            return GuardResult.deny(f"the agent may only write {config.CATALOG}.sandbox.{AGENT_TMP_PREFIX}<name> "
+                                    f"tables; '{t}' is not one", kind=res.kind, targets=res.targets)
+    tree = sqlglot.parse_one(sql, read="databricks")
+    if tree.find(exp.Comment, exp.SchemaCommentProperty, exp.CommentColumnConstraint, exp.AlterSet,
+                 exp.AlterColumn, exp.Property):
+        return GuardResult.deny("comments, tags and table properties can't be set from run_sql_sandbox",
+                                kind=res.kind, targets=res.targets)
+    return res
 
 
 def check_target(name: str) -> GuardResult:
@@ -246,9 +326,9 @@ def check_expression(expr: str, allowed_columns: set[str] | None = None) -> Guar
     inner = tree.expressions[0]
     if any(inner.find_all(exp.Subquery, exp.Select, exp.Table, exp.Star)):
         return GuardResult.deny("a subquery, table or * is not allowed in expressions")
-    bad_fn = _forbidden_function_in(inner)
+    bad_fn = _function_violation(inner)
     if bad_fn:
-        return GuardResult.deny(f"function {bad_fn}() is not allowed")
+        return GuardResult.deny(bad_fn)
     cols = inner.find_all(exp.Column)
     names = set()
     for c in cols:
@@ -457,7 +537,7 @@ def _check_pipeline_file(file_name: str, folder: str, sql: str, target: str) -> 
             pos = t.end + 1
     query.append(text[pos:q_tokens[-1].end + 1])
     query_sql = "".join(query)
-    inner = check_sql(query_sql, "readonly")
+    inner = check_sql(query_sql, "readonly", allow_read_files=True)
     if not inner.allowed:
         return GuardResult.deny(f"defining query rejected: {inner.reason}")
     tree = sqlglot.parse_one(query_sql, read="databricks")

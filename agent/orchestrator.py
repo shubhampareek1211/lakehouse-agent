@@ -194,7 +194,7 @@ async def run_explore(question: str, emit: Emit = None) -> RunContext:
             ans, why = await _phase(ctx, "explorer", builder.explore(ctx))
             if why:
                 raise TimeoutError(why)
-            verified, details = await asyncio.to_thread(_verify_answer, ans)
+            verified, details = await asyncio.to_thread(_verify_answer, ans, question)
             ctx.add_checks([CheckResult(name="evidence_reproduces_numbers", passed=verified, details=details,
                                         evidence_sql=ans.evidence_sql)])
     except BaseException as e:
@@ -208,30 +208,26 @@ async def run_explore(question: str, emit: Emit = None) -> RunContext:
     return ctx
 
 
-def _verify_answer(ans: builder.Answer) -> tuple[bool, str]:
-    """Re-run the explorer's evidence SQL (guarded, read-only) and check every number in the answer appears in it."""
-    if not ans.numbers:
-        return True, "no numbers claimed"
-    if not ans.evidence_sql.strip():
-        return False, "numbers claimed without evidence SQL"
+def _verify_answer(ans: builder.Answer, question: str = "") -> tuple[bool, str]:
+    """Code decides whether the answer is supported (agent/verify.py): the evidence SQL must read a prod table, and
+    every number in the answer TEXT (plus the model's `numbers`) must appear in its result at the written precision."""
+    from agent import verify
+    claims = verify.claims_to_verify(ans.answer, ans.numbers, question)
+    if not claims:
+        return True, "the answer states no numbers to verify"
+    problem = verify.evidence_problem(ans.evidence_sql)
+    if problem:
+        return False, problem
     from mcp_server.tools.sql import run_sql_readonly
     r = run_sql_readonly.__wrapped__(ans.evidence_sql, 50)
     if not r.ok:
         return False, f"evidence SQL failed: {r.error}"
-    values = []
-    for row in r.rows:
-        for v in row:
-            try:
-                values.append(float(v))
-            except (TypeError, ValueError):
-                pass
-
-    def found(n: float) -> bool:
-        return any(abs(v - n) <= max(0.006 * abs(n), 0.01) for v in values) or any(
-            abs(v * 100 - n) <= max(0.006 * abs(n), 0.01) for v in values)  # a share shown as a percentage
-    missing = [n for n in ans.numbers if not found(n)]
-    return (not missing, f"numbers not found in the evidence result: {missing}" if missing
-            else f"all {len(ans.numbers)} numbers reproduced by the evidence SQL ({r.row_count} rows)")
+    if r.truncated:
+        return False, f"evidence result has more than {r.row_count} rows; it must be small enough to compare in full"
+    found, missing = verify.match(claims, r.columns, r.rows)
+    if missing:
+        return False, f"not found in the evidence result: {missing} (matched: {found})"
+    return True, f"all {len(claims)} numbers reproduced by the evidence SQL: " + "; ".join(found)
 
 
 def load_summary(run_id: str) -> dict:

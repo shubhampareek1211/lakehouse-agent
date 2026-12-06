@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from agent.guards import check_sql
+from agent.guards import check_agent_sandbox_sql, check_sql
 from mcp_server.databricks_client import client
 from mcp_server.tools.common import log_event, tool
 
@@ -45,9 +45,10 @@ def run_sql_readonly(sql: str, limit: int = 50) -> SqlResult:
 
 @tool(read_only=False)
 def run_sql_sandbox(sql: str) -> SqlResult:
-    """Run one statement that may write, but ONLY to <catalog>.sandbox.* (fully qualified names), e.g.
-    CREATE OR REPLACE TABLE databrickslearning.sandbox.my_table AS SELECT ... Writes anywhere else are blocked."""
-    g = check_sql(sql, "sandbox")
+    """Run one statement that may write, but ONLY to <catalog>.sandbox.tmp_* tables (fully qualified), e.g.
+    CREATE OR REPLACE TABLE databrickslearning.sandbox.tmp_airport_check AS SELECT ... Writes anywhere else, and
+    comments / tags / table properties, are blocked."""
+    g = check_agent_sandbox_sql(sql)
     if not g.allowed:
         _blocked(sql, g.reason, "run_sql_sandbox")
         return SqlResult(ok=False, error=f"BLOCKED by guard: {g.reason}", blocked=True)
