@@ -8,10 +8,10 @@ Base commit: `0d7998f`. Demo: Thu 12/10.
 | ID | Task | Owner | Status |
 |----|------|-------|--------|
 | T1 | Cleanup: reject `build_1206_211304_22d696`, push commits, fill `config/prices.yaml` | human + orchestrator | waiting on human |
-| T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | reported (`1c8cf2d`); finishing 2 contract requests from evals |
+| T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | done, merged `9a717fc` |
 | T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | done, merged `1abdd99`; references validated live |
 | T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | done, merged `01ba169` |
-| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | after T2-T4 |
+| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | merged + offline-verified; live steps wait for OK |
 
 ## Rules for every subagent
 
@@ -179,3 +179,10 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
   inject's result) to ops. Default deploy settings: project phonic-weaver-475017-n1, CPU always on (`51bc007`).
 - Integration TODO (orchestrator, from reports): mcp_server/tools/common.py: never cache blocked/ok=False tool
   results, log guard_blocked on a cached blocked hit, cache TTL; memory.record_finding(run_id=...) override.
+- 12/6: T2 done (`2e21a34`), reviewed (only owned files; ops approval re-hashes diagnosis + patch against the
+  governance record; inject/reset behind approval passcode + kill switch; no prod writes), merged as `9a717fc`.
+  400 passed (evals' FAULT_TYPES check now active). app.js syntax OK (jsc). Ops page + /api/ops/status work
+  live (read-only); inject without passcode -> 403. Integration fixes: eval cache 12h TTL and no caching of
+  blocked/failed results; save_finding(run_id) for ops approvals (tool signature unchanged). 403 passed.
+  Next (each needs the human's OK): live ops run (reset --wait, inject null_spike, investigate, approve);
+  pilot; push + secrets + deploy + CD.
