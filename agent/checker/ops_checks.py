@@ -124,7 +124,11 @@ class Symptoms:
         if self.cross_file_duplicates:
             out["duplicate_file"] = f"{self.cross_file_duplicates:,} trips appear under more than one source_file"
         if (f := self._files_over("pu_null", SPIKE_FILE_RATE)):
-            out["null_spike"] = f"PULocationID NULL rate per file: {_fmt(f)}"
+            nulls = sum(self.files[k]["pu_null"] for k in f)
+            resc = sum(self.files[k].get("pu_null_rescued", 0) for k in f)
+            out["null_spike"] = (f"PULocationID NULL rate per file: {_fmt(f)}; code-measured recoverability: "
+                                 f"{resc:,} of {nulls:,} NULL rows carry _rescued_data"
+                                 + (" (the values are lost: no recovery is possible)" if not resc else ""))
         if (f := self._files_over("pu_unknown", UNKNOWN_FILE_RATE)):
             out["bad_join_key"] = f"PULocationID without a taxi_zones match per file: {_fmt(f)}"
         return out
@@ -153,18 +157,22 @@ def measure_bronze(runner) -> Symptoms:
     s.extra_columns = sorted(c for c in cols if c not in BRONZE_COLUMNS)
     rescued = "_rescued_data" in cols
     rescued_expr = "SUM(CASE WHEN b._rescued_data IS NOT NULL THEN 1 ELSE 0 END)" if rescued else "0"
-    for f, n, pu_null, pu_unknown, resc, tip_null, fare_null in _rows(runner, f"""
+    # NULL keys whose raw value might sit in _rescued_data: lets the critic tell recoverable rows from lost ones
+    pu_resc_expr = ("SUM(CASE WHEN b.PULocationID IS NULL AND b._rescued_data IS NOT NULL THEN 1 ELSE 0 END)"
+                    if rescued else "0")
+    for f, n, pu_null, pu_unknown, resc, tip_null, fare_null, pu_resc in _rows(runner, f"""
         SELECT b.source_file, count(*) AS n,
                SUM(CASE WHEN b.PULocationID IS NULL THEN 1 ELSE 0 END) AS pu_null,
                SUM(CASE WHEN b.PULocationID IS NOT NULL AND z.location_id IS NULL THEN 1 ELSE 0 END) AS pu_unknown,
                {rescued_expr} AS rescued,
                SUM(CASE WHEN b.tip_amount IS NULL THEN 1 ELSE 0 END) AS tip_null,
-               SUM(CASE WHEN b.fare_amount IS NULL THEN 1 ELSE 0 END) AS fare_null
+               SUM(CASE WHEN b.fare_amount IS NULL THEN 1 ELSE 0 END) AS fare_null,
+               {pu_resc_expr} AS pu_null_rescued
         FROM {BRONZE} b LEFT JOIN {ZONES} z ON CAST(b.PULocationID AS INT) = z.location_id
         GROUP BY b.source_file""", 500):
         s.files[str(f)] = {"n": int(n), "pu_null": int(pu_null or 0), "pu_unknown": int(pu_unknown or 0),
                            "rescued": int(resc or 0), "tip_amount_null": int(tip_null or 0),
-                           "fare_amount_null": int(fare_null or 0)}
+                           "fare_amount_null": int(fare_null or 0), "pu_null_rescued": int(pu_resc or 0)}
     if rescued and any(v["rescued"] for v in s.files.values()):
         keys = set()
         for (blob,) in _rows(runner, f"SELECT _rescued_data FROM {BRONZE} WHERE _rescued_data IS NOT NULL LIMIT 20", 20):

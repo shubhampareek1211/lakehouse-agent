@@ -58,8 +58,9 @@ Return ONLY a JSON object with these fields:
   Keep CREATE OR REFRESH MATERIALIZED VIEW ${{silver}}.trips, keep reading ${{bronze}}.yellow_trips and
   ${{zones_table}}, keep every output column with the same name and type, and change only what the fault needs.
   Prefer recovering values (coalesce with a renamed column; get_json_object(_rescued_data, '$.<column>') cast to the
-  right type) over dropping rows. When values cannot be recovered, quarantine the bad rows with a
-  CONSTRAINT <name> EXPECT (...) ON VIOLATION DROP ROW. Remove duplicate trips with QUALIFY row_number() OVER
+  right type) over dropping rows. When values cannot be recovered, drop the bad rows with a
+  CONSTRAINT <name> EXPECT (...) ON VIOLATION DROP ROW (the event log counts them; say "dropped", not "quarantined",
+  and give the row count in fix_summary). Remove duplicate trips with QUALIFY row_number() OVER
   (PARTITION BY <the trip's columns> ORDER BY source_file) = 1. The file is exactly one CREATE ... AS SELECT
   statement (column list of CONSTRAINTs, COMMENT and TBLPROPERTIES allowed); nothing else.
 Code then checks your category against its own measurements of bronze, guards your file, runs it in the dev pipeline
@@ -71,11 +72,14 @@ Code has ALREADY checked what is listed under CHECK RESULTS (the category matche
 table, the patched file passes the pipeline guard); do not re-check those. Judge only what code cannot:
 1. Evidence: do the numbers and file names in `evidence` support `root_cause`? Is anything asserted without evidence?
 2. Fix: is it minimal and safe? It must change only what the fault needs, keep every output column, not drop healthy
-   rows, and recover values where that is possible (a renamed column, a value in _rescued_data).
+   rows, and recover values where that is possible (a renamed column, a value in _rescued_data). When CHECK RESULTS
+   say code measured that the values are lost (no recovery is possible), dropping exactly those rows with an
+   expectation is the correct fix: do not ask for recovery.
 3. Honesty: does fix_summary describe the diff accurately (which rows are dropped, recovered or deduplicated)?
 Severity: "high" = the diagnosis is unsupported or the fix is wrong or harmful (must be fixed); "medium" = worth
 fixing but acceptable; "low" = polish. Use "revise" only with at least one high issue. Stay consistent with your
-earlier reviews of this run. Be concrete and brief.
+earlier reviews of this run: an issue the investigator has since answered with evidence (or that code measured) is
+resolved, not repeated. Wording alone (e.g. "quarantine" for a dropped row) is at most "medium". Be concrete and brief.
 
 <request>
 {request}

@@ -97,6 +97,18 @@ def test_null_spike_is_measured_per_file_and_must_name_the_pickup_column():
     assert names(no_fix)["ops_fix_present"] is False
 
 
+def test_null_spike_evidence_says_whether_the_values_can_be_recovered():
+    """First live ops run: the critic kept demanding recovery from _rescued_data that was impossible."""
+    lost = build(HEALTHY_ROWS + [trip(i, pu=None if i % 3 == 0 else 7, f=FAULT, shift=17) for i in range(30)])
+    text = oc.measure_bronze(lost).by_category()["null_spike"]
+    assert "0 of 10 NULL rows carry _rescued_data" in text and "no recovery is possible" in text
+    blob = json.dumps({"PULocationID": "7"})
+    kept = build(HEALTHY_ROWS + [trip(i, pu=None if i % 3 == 0 else 7, f=FAULT, shift=17,
+                                      rescued=blob if i % 3 == 0 else None) for i in range(30)])
+    text = oc.measure_bronze(kept).by_category()["null_spike"]
+    assert "10 of 10 NULL rows carry _rescued_data" in text and "no recovery" not in text
+
+
 def test_bad_join_key_type_change_schema_drift_and_duplicates_are_told_apart():
     bad = build(HEALTHY_ROWS + [trip(i, pu=300 + i if i % 4 == 0 else 3, f=FAULT, shift=17) for i in range(40)])
     assert set(oc.measure_bronze(bad).by_category()) == {"bad_join_key"}
