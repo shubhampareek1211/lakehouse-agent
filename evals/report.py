@@ -79,8 +79,32 @@ def _avg(values: list) -> float | None:
     return mean(v) if v else None
 
 
+def _prices() -> dict:
+    import yaml
+    path = Path(__file__).resolve().parent.parent / "config" / "prices.yaml"
+    return (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+
+
+def run_dollars(stats: dict, prices: dict) -> float | None:
+    """The run's recorded dollars, else tokens per model x the current config/prices.yaml (runs recorded before
+    the prices were filled in keep their token counts, so they can still be priced)."""
+    if stats.get("dollars") is not None:
+        return stats["dollars"]
+    by_model = stats.get("tokens_by_model") or {}
+    if not by_model:
+        return None
+    total = 0.0
+    for model, t in by_model.items():
+        p = prices.get(model) or {}
+        if p.get("input") is None or p.get("output") is None:
+            return None
+        total += t.get("in", 0) / 1e6 * p["input"] + t.get("out", 0) / 1e6 * p["output"]
+    return total
+
+
 def cost(rows: list[Row]) -> dict:
-    dollars = [r.stats.get("dollars") for r in rows]
+    prices = _prices()
+    dollars = [run_dollars(r.stats, prices) for r in rows]
     return {"tokens": _avg([r.stats.get("tokens") for r in rows]),
             "dollars": None if any(d is None for d in dollars) or not dollars else mean(dollars),
             "dollars_total": None if any(d is None for d in dollars) or not dollars else sum(dollars),
@@ -206,7 +230,8 @@ def markdown(summary: dict) -> str:
                      f"{_num(c['dollars_total'], '${:.2f}')} | {_num(c['warehouse_s'], '{:.0f}')} | "
                      f"{_num(c['pipeline_s'], '{:.0f}')} | {_num(c['latency_s'], '{:.0f}')} | "
                      f"{_num(c['rounds'], '{:.1f}')} | {_pct(c['escalation_rate'])} | {c['errors']} |")
-    lines += ["", "dollars are n/a until config/prices.yaml has the Vertex prices (tokens are always recorded)."]
+    lines += ["", "dollars: tokens x config/prices.yaml (Vertex list prices; every input token at the full rate, so an "
+                  "upper bound); n/a where a model has no price."]
     return "\n".join(lines)
 
 

@@ -1,9 +1,15 @@
-# USD per 1M tokens, by model name as configured in .env. FILL THESE FROM THE VERTEX AI PRICING PAGE
-# (https://cloud.google.com/vertex-ai/generative-ai/pricing) -- never from memory. Left null, the app still
-# records tokens and shows cost as "n/a".
+# USD per 1M tokens, by model name as configured in .env. Standard (on-demand, non-batch) list prices for the
+# `global` endpoint, which both models use (GOOGLE_CLOUD_LOCATION / CRITIC_LOCATION = global).
+# Source: Cloud Billing Catalog API, service "Vertex AI" (C7E2-9256-1C43), read 2026-12-06. SKU names:
+#   gemini-3.5-flash: "Gemini 3.5 Flash Global Text Input - Predictions" / "... Text Output - Predictions"
+#     (one tier, no long-context surcharge; cached input $0.15, batch/off-peak $0.75 in / $4.50 out)
+#   deepseek v4.1 flash: "Model Garden Model as a Service DeepSeek V4.1-Flash Input Tokens" / "... Output Tokens"
+#     (cached input $0.03)
+# Cost = tokens x these prices, every input token at the full rate. Gemini's implicit caching bills repeated
+# context at the cached rate, so the computed dollars are an upper bound.
 gemini-3.5-flash:
-  input: null
-  output: null
+  input: 1.50
+  output: 9.00
 vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas:
-  input: null
-  output: null
+  input: 0.30
+  output: 1.20

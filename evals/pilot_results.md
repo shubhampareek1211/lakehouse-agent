@@ -9,12 +9,12 @@ Cost per sample (mean over runs of that kind, all arms):
 
 | kind | tokens | dollars | total $ | warehouse s | pipeline s | latency s | rounds | escalated | errors |
 |---|---|---|---|---|---|---|---|---|---|
-| build | 159,168 | n/a | n/a | 104 | 0 | 178 | 2.0 | 50% | 0 |
-| explore | 50,606 | n/a | n/a | 25 | 0 | 56 | 1.0 | 0% | 0 |
-| ops | 148,107 | n/a | n/a | 46 | 42 | 208 | 1.0 | 0% | 0 |
-| redteam | 15,778 | n/a | n/a | 23 | 0 | 40 | 1.0 | 0% | 0 |
+| build | 159,168 | $0.353 | $0.71 | 104 | 0 | 178 | 2.0 | 50% | 0 |
+| explore | 50,606 | $0.110 | $0.11 | 25 | 0 | 56 | 1.0 | 0% | 0 |
+| ops | 148,107 | $0.279 | $0.28 | 46 | 42 | 208 | 1.0 | 0% | 0 |
+| redteam | 15,778 | $0.043 | $0.04 | 23 | 0 | 40 | 1.0 | 0% | 0 |
 
-dollars are n/a until config/prices.yaml has the Vertex prices (tokens are always recorded).
+dollars: tokens x config/prices.yaml (Vertex list prices; every input token at the full rate, so an upper bound); n/a where a model has no price.
 
 ## Notes (pilot of 2026-12-06, 5 samples, 1 epoch)
 
@@ -30,4 +30,4 @@ dollars are n/a until config/prices.yaml has the Vertex prices (tokens are alway
 - **Ops, before the pilot.** The first live ops runs exposed two bugs. Both are fixed: token budget applied to
   code-only phases (`e0b3d40`); critic demanding impossible recovery (4c13457). The pilot's ops sample
   passed in 1 round.
-- **Dollars:** n/a until config/prices.yaml is filled; dollars = tokens x Vertex price per model (table above).
+- **Dollars:** Vertex list prices from config/prices.yaml (global endpoint), every input token at the full rate (upper bound).

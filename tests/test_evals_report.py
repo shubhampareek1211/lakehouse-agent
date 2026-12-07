@@ -65,3 +65,12 @@ def test_toolset_eval_cache_defaults_to_the_environment(monkeypatch):
     runner.toolset(ctx, ["search_tables"])
     runner.toolset(ctx, ["search_tables"], eval_cache=True)
     assert [h.get("X-Eval-Cache") for h in seen] == ["1", None, "1"]
+
+
+def test_dollars_are_computed_from_tokens_when_the_run_recorded_none():
+    from evals.report import run_dollars
+    prices = {"g": {"input": 1.5, "output": 9.0}, "d": {"input": 0.3, "output": 1.2}}
+    stats = {"dollars": None, "tokens_by_model": {"g": {"in": 1_000_000, "out": 100_000}, "d": {"in": 10_000, "out": 0}}}
+    assert abs(run_dollars(stats, prices) - (1.5 + 0.9 + 0.003)) < 1e-9
+    assert run_dollars({"dollars": 0.42}, prices) == 0.42
+    assert run_dollars({"tokens_by_model": {"x": {"in": 1, "out": 1}}}, prices) is None
