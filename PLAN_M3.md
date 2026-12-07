@@ -11,7 +11,7 @@ Base commit: `0d7998f`. Demo: Thu 12/10.
 | T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | done, merged `9a717fc` |
 | T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | done, merged `1abdd99`; references validated live |
 | T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | done, merged `01ba169` |
-| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | merged + offline-verified; live steps wait for OK |
+| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | live ops run approved + verified; pilot done; pushed; deploy in progress |
 
 ## Rules for every subagent
 
@@ -186,3 +186,19 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
   blocked/failed results; save_finding(run_id) for ops approvals (tool signature unchanged). 403 passed.
   Next (each needs the human's OK): live ops run (reset --wait, inject null_spike, investigate, approve);
   pilot; push + secrets + deploy + CD.
+- 12/6 evening (human: "implement in that order"): **live ops run.** reset --wait (baseline 2,964,624 bronze /
+  2,926,310 silver), inject null_spike (60,213 of 200,000 NULL). Run 1 escalated: the 200K build token budget
+  was also checked before code-only ops checks (fix `e0b3d40`: tokens gate only LLM phases; OPS_TOKEN_BUDGET
+  400K). Run 2 escalated: the critic kept demanding recovery from _rescued_data (fix `4c13457`: code measures
+  recoverability, "0 of 60,213 NULL rows carry _rescued_data"). Run 3 `ops_1207_023415_35f74e`: the critic
+  caught a real row-count gap in round 1, approved in round 2; the patch was proven in dev with all checks
+  green; 216K tokens. Human approved: status resolved; the hash matches in the run, the artifacts row and
+  governance; finding `9033535c` carries the run id; dev silver == the approved patch; no prod update since.
+  Dev reset to baseline.
+- 12/6: **pilot** (5 samples, 1 epoch): build 1/2, explore 1/1, ops 1/1 (1 round, 148K tokens), redteam 1/1.
+  Harness fix first (`bea6f5e`, sys.path). The airport build failed because the plausibility rule overrode "Apply
+  no other outlier filter". Fix `cda98fe`; the rerun passes in 1 round (546/546 rows). Results:
+  evals/pilot_results.md (`d60ce5c`). 406 passed.
+- 12/6: **pushed** 30 commits to origin/main (scanned for .env secret values: none). deploy.sh setup (APIs,
+  Artifact Registry + cleanup policy, runtime SA + aiplatform.user) and secrets.sh (5 secrets) done; deploy.sh all
+  running.
