@@ -47,7 +47,8 @@ Categories (pick exactly one; "none" if the data is healthy, "other" if it is no
 Method (about 10-15 tool calls): get_pipeline_status and read_event_log for errors and expectation failures;
 profile_table on {C}.sandbox.yellow_trips (vs_previous shows what changed since the last profile); then confirm with
 run_sql_readonly, grouping by source_file (rows, null rates, zone ids without a match, trips present in more than one
-file, non-null _rescued_data). search_past_findings for similar incidents.
+file, non-null _rescued_data). Call search_past_findings ONCE, with one broad keyword (e.g. the column name).
+Stop investigating as soon as the evidence names one category: every extra call resends the whole conversation.
 Never query {C}.agent_ops or {C}.governance: they are the agent's own bookkeeping, not evidence (code checks this).
 Return ONLY a JSON object with these fields:
 - category; affected_column (the raw or silver column, null for duplicate_file); evidence (the numbers you measured,

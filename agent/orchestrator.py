@@ -77,9 +77,19 @@ async def run_build(run_id: str, spec: RequestSpec | None = None, emit: Emit = N
             pass
 
 
-async def _phase(ctx: RunContext, what: str, coro, floor_s: float = 5.0):
-    """Run one phase with the run's remaining time as its timeout. Returns (result, None) or (None, reason)."""
-    if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+def _token_budget(ctx: RunContext) -> int:
+    return config.OPS_TOKEN_BUDGET if ctx.mode == "ops" else config.TOKEN_BUDGET
+
+
+def _over(ctx: RunContext, llm: bool) -> str | None:
+    """Tokens gate only phases that call an LLM; every phase is gated by the run's time limit."""
+    return ctx.over_budget(_token_budget(ctx) if llm else float("inf"), config.RUN_DEADLINE_S)
+
+
+async def _phase(ctx: RunContext, what: str, coro, floor_s: float = 5.0, llm: bool = True):
+    """Run one phase with the run's remaining time as its timeout. Returns (result, None) or (None, reason).
+    llm=False marks a code-only phase (checks, waiting): a spent token budget does not stop it."""
+    if (why := _over(ctx, llm)):
         coro.close()
         return None, f"{why} before {what}"
     remaining = ctx.remaining(config.RUN_DEADLINE_S)
@@ -115,7 +125,8 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
             # 2. Fast checker (code, no LLM)
             with span(f"fast_checker_r{ctx.round}", "TOOL"):
                 checks, why = await _phase(ctx, "fast checker",
-                                           asyncio.to_thread(fast.run_fast, client(), art, spec, ctx.run_id))
+                                           asyncio.to_thread(fast.run_fast, client(), art, spec, ctx.run_id),
+                                           llm=False)
             if why:
                 return await _escalate(ctx, why)
             ctx.add_checks(checks)
@@ -141,7 +152,7 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
             # 4. Slow checker (dev pipeline: guard, validate, update this dataset, expectations). It has its own
             #    pipeline timeouts and cleans up its dev file itself, so it is not cut short mid-update.
             if run_slow_tier:
-                if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+                if (why := _over(ctx, llm=False)):
                     return await _escalate(ctx, f"{why} before the pipeline check")
                 await ctx.event("stage", {"stage": "pipeline", "text": "Writing the dev pipeline file, validating, "
                                                                        "running the update (1-3 min)"})
@@ -280,7 +291,8 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
         ctx.trace_id = getattr(root, "trace_id", None)
         # An update started by the fault injection must finish first, or the fault is not in the tables yet.
         await ctx.event("stage", {"stage": "pipeline", "text": "Waiting for the dev pipeline to be idle"})
-        busy, why = await _phase(ctx, "waiting for the dev pipeline", asyncio.to_thread(_wait_dev_idle))
+        busy, why = await _phase(ctx, "waiting for the dev pipeline", asyncio.to_thread(_wait_dev_idle),
+                                    llm=False)
         if why:
             return await _escalate(ctx, why, _ops_extra(diag))
         if busy:
@@ -304,7 +316,8 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
             calls = [e for e in ctx._events if e["kind"] == "tool_call"]  # this round's (earlier ones are flushed)
             with span(f"ops_precheck_r{ctx.round}", "TOOL"):
                 res, why = await _phase(ctx, "ops checks",
-                                        asyncio.to_thread(ops_checks.precheck, client(), diag, calls, symptoms))
+                                        asyncio.to_thread(ops_checks.precheck, client(), diag, calls, symptoms),
+                                        llm=False)
             if why:
                 return await _escalate(ctx, why, _ops_extra(diag))
             pre, symptoms = res
@@ -335,7 +348,7 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
             # 4. Slow tier: the patch runs in the dev pipeline and code measures the symptom in silver. It holds the
             #    dev-pipeline lock and has its own pipeline timeouts, so it is not cut short mid-update.
             if run_slow_tier:
-                if (why := ctx.over_budget(config.TOKEN_BUDGET, config.RUN_DEADLINE_S)):
+                if (why := _over(ctx, llm=False)):
                     return await _escalate(ctx, f"{why} before the pipeline check", _ops_extra(diag))
                 await ctx.event("stage", {"stage": "pipeline", "text": "Applying the patch in the dev pipeline, "
                                                                        "validating, updating (2-5 min)"})

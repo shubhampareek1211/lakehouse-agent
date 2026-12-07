@@ -51,6 +51,8 @@ CRITIC_LOCATION = _opt("CRITIC_LOCATION", "global")
 # Limits (brief §2) ----------------------------------------------------------------------------------
 MAX_ROUNDS = 3
 TOKEN_BUDGET = int(_opt("TOKEN_BUDGET", "200000"))
+# An ops investigation explores before it knows what broke (the first live one: 19 calls, ~300K tokens).
+OPS_TOKEN_BUDGET = int(_opt("OPS_TOKEN_BUDGET", "400000"))
 RUN_DEADLINE_S = int(_opt("RUN_DEADLINE_S", "900"))
 MAX_RESULT_ROWS = 50
 MAX_RESULT_CHARS = 8000

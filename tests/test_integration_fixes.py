@@ -68,3 +68,29 @@ def test_save_finding_uses_the_given_run_id_and_the_tool_keeps_its_signature(mon
     assert r.ok and '"run_id":"ops_1206_000000_abcdef"' in db.inserts[0][1][0]["payload"]
     import inspect
     assert "run_id" not in inspect.signature(memory.record_finding.__wrapped__).parameters
+
+
+def test_token_budget_gates_only_llm_phases_and_ops_has_its_own():
+    """First live ops run: one investigation spent 301,710 tokens and the code-only ops checks never ran."""
+    import asyncio
+
+    import config
+    from agent import orchestrator
+    from agent.context import RunContext
+
+    ops = RunContext.new("ops", "r")
+    ops.usage.add(config.BUILDER_MODEL, 290_000, 12_000)
+    assert config.TOKEN_BUDGET < ops.usage.total_tokens < config.OPS_TOKEN_BUDGET
+    assert orchestrator._over(ops, llm=True) is None  # the critic may still review the diagnosis
+
+    build = RunContext.new("build", "r")
+    build.usage.add(config.BUILDER_MODEL, 290_000, 12_000)
+    assert "token budget" in orchestrator._over(build, llm=True)
+    assert orchestrator._over(build, llm=False) is None  # checks still run on what the builder produced
+
+    async def code_only():
+        return 42
+    res, why = asyncio.run(orchestrator._phase(build, "fast checker", code_only(), llm=False))
+    assert (res, why) == (42, None)
+    res, why = asyncio.run(orchestrator._phase(build, "builder", code_only()))
+    assert res is None and "token budget" in why
