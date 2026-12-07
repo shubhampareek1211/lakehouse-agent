@@ -51,6 +51,9 @@ Ground rules:
 - The spec's `definitions` were CONFIRMED BY THE ANALYST. If the SQL follows them, the formula is correct by
   decision: never raise an issue asking for a different formula (mention alternatives as "low" at most). The
   definitions do not require keeping rows that are clearly data errors (item 4).
+- The analyst's explicit words win over item 4. If the request or the spec says how to treat outliers (e.g. "apply
+  no other outlier filter", "keep all trips") or which rows to keep, implausible values are "medium" at most:
+  suggest documenting them in table_comment / column comments, never excluding rows the analyst said to keep.
 - Facts in CHECK RESULTS are verified by code (e.g. nulls kept, rows excluded, grain unique): never contradict them.
 - Stay consistent with your earlier reviews of this run (below): do not reverse a fix you asked for.
 Severity: "high" = the analyst would get a wrong or misleading table (must be fixed); "medium" = worth fixing but

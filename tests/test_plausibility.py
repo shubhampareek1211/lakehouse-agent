@@ -127,3 +127,8 @@ def test_critic_sees_plausibility_evidence_in_full():
     long = "fpm: min 0.36 (Staten Island) " + "x" * 1500
     assert critic._detail_limit("output_profile") > len(long) > critic._detail_limit("constraint_naming")
     assert "Plausibility" in critic.PROMPT
+
+
+def test_critic_never_filters_against_the_analysts_explicit_words():
+    """Pilot build_airport_daily_pickups: the request said "Apply no other outlier filter"; the critic demanded one."""
+    assert "explicit words win over item 4" in critic.PROMPT and "no other outlier filter" in critic.PROMPT
