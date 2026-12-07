@@ -11,7 +11,7 @@ Base commit: `0d7998f`. Demo: Thu 12/10.
 | T2 | Ops mode: fault injection, `run_ops`, ops checks, Ops page | subagent **ops** | done, merged `9a717fc` |
 | T3 | Eval harness + pilot (prepared, not run live) | subagent **evals** | done, merged `1abdd99`; references validated live |
 | T4 | Deploy to Cloud Run (prepared, not executed) | subagent **deploy** | done, merged `01ba169` |
-| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | live ops run approved + verified; pilot done; pushed; deploy in progress |
+| T5 | Integration: merge branches, live validation, pilot run, deploy | orchestrator (asks human first) | done: live ops run verified, pilot, deploy + CD live |
 
 ## Rules for every subagent
 
@@ -202,3 +202,8 @@ Reference: `/Users/shubhampareek/Desktop/AAI/fitbit-agent` (Pulse) `Dockerfile`,
 - 12/6: **pushed** 30 commits to origin/main (scanned for .env secret values: none). deploy.sh setup (APIs,
   Artifact Registry + cleanup policy, runtime SA + aiplatform.user) and secrets.sh (5 secrets) done; deploy.sh all
   running.
+- 12/6: **deployed**: https://lakehouse-agent-3d4n5heeaq-uw.a.run.app (revision 00001 = `d60ce5c`, CPU always on,
+  max 1 instance, timeout 3600). smoke.sh: 11/11 checks pass; --live: an explore run on Cloud Run answered with evidence.
+  **Continuous deploy** (human authorized the GitHub app): build SA `lakehouse-agent-build`, connection
+  `lakehouse-agent-gh`, trigger `lakehouse-agent-main` (push to main; md/docs/evals-only pushes skipped). Manual
+  trigger run: build SUCCESS -> revision 00002 = `8bc456f` with the service config kept; smoke 0 failed.
