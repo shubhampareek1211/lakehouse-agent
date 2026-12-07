@@ -45,6 +45,8 @@ PROD_REF = re.compile(r"\b(raw|bronze|silver|gold)\s*\.\s*`?\w+", re.I)
 
 def warehouse() -> Runner:
     """The agent identity's warehouse client (tests replace this with a DuckDB runner)."""
+    from evals.task import root_on_path  # Inspect restores sys.path after loading tasks
+    root_on_path()
     from mcp_server.databricks_client import client
     return client()
 

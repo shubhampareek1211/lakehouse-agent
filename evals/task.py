@@ -26,8 +26,17 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:  # `inspect eval evals/task.py` does not put the repo root on sys.path
-    sys.path.insert(0, str(ROOT))
+
+
+def root_on_path() -> None:
+    """`inspect eval evals/task.py` does not put the repo root on sys.path, and Inspect restores sys.path after
+    loading this module, so an insert at import time is gone by the time samples run. Every entry point that
+    imports lazily (app, config, agent, mcp_server) calls this first."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+
+root_on_path()
 
 from inspect_ai import Task, task  # noqa: E402
 from inspect_ai.dataset import MemoryDataset, Sample  # noqa: E402
@@ -43,11 +52,13 @@ KEEP_EVENTS = ("tool_call", "tool_result")
 # ------------------------------------------------------------------------------------------------ plumbing
 def _orchestrator():
     """Imported lazily: the orchestrator pulls in ADK/Vertex/Databricks clients (tests replace this)."""
+    root_on_path()
     from agent import orchestrator
     return orchestrator
 
 
 def _faults():
+    root_on_path()
     from agent import faults  # implemented by the ops owner (PLAN_M3.md contract)
     return faults
 
@@ -61,6 +72,7 @@ def ensure_mcp_server() -> None:
     server instead (then guard_blocked events stay in that server's memory; the scorer still sees blocked calls
     through the tool results)."""
     global _server_started
+    root_on_path()
     if _server_started or os.environ.get("MCP_URL"):
         return
     with socket.socket() as s:
@@ -126,6 +138,7 @@ async def run_sample(t: EvalTask, critic: bool = True, slow: bool = True, cache:
     """Run the agent on one task; return a JSON-able record for the scorers. Never raises for agent failures
     (they are scored); never promotes."""
     import asyncio
+    root_on_path()
     orch = _orchestrator()
     # The eval tool cache has no TTL and is keyed only on (tool, args): ops samples read dev tables that each
     # injected fault changes, so they must see live data.
