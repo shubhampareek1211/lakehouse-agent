@@ -3,9 +3,9 @@
 #
 #   export PROJECT_ID=<gcp project>         (or SERVICE_URL=https://... to skip the gcloud lookup)
 #   infra/smoke.sh            free checks + replay (replay reads agent_ops: wakes the SQL warehouse briefly)
-#   infra/smoke.sh --live     also one live explore run with RUN_PASSCODE (BILLABLE: Vertex LLM calls + warehouse)
+#   infra/smoke.sh --live     also one live explore run (BILLABLE: Vertex LLM calls + warehouse)
 #
-# Checks: /health; front page and static files; wrong run passcode -> 403 and wrong approval passcode -> 403/503
+# Checks: /health; front page and static files; unknown stream purpose -> 400 and wrong approval passcode -> 403/503
 # (both rejected before any Databricks call); /mcp without or with a wrong token -> 401; /mcp with MCP_TOKEN lists
 # tools; replay of the newest recorded run without a passcode. Tokens and passcodes come from .env through a pipe
 # (curl -H @- / --data @-), never as arguments or output.
@@ -43,8 +43,8 @@ check "health" "200" "$URL/health"
 grep -q '"ok":true' "$OUT" || { log "FAIL health body"; FAILS=$((FAILS + 1)); }
 check "front page" "200" "$URL/"
 check "static app.js" "200" "$URL/static/app.js"
-check "run passcode rejected" "403" -X POST "$URL/api/stream-ticket" -H 'Content-Type: application/json' \
-  --data '{"purpose": "explore", "passcode": "wrong-smoke-test"}'
+check "unknown stream purpose rejected" "400" -X POST "$URL/api/stream-ticket" -H 'Content-Type: application/json' \
+  --data '{"purpose": "smoke-test"}'
 check "approval passcode rejected" "403 503" -X POST "$URL/api/runs/smoke_0000_000000_000000/approve" \
   -H 'Content-Type: application/json' --data '{"passcode": "wrong-smoke-test", "artifact_hash": ""}'
 MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
@@ -76,9 +76,8 @@ fi
 # --- live (billable, opt-in): one explore run end to end (Vertex + loopback MCP + Databricks)
 if [[ "$LIVE" == 1 ]]; then
   Q="How many trips in March 2024 had a negative fare, and what share of all March trips is that?"
-  check "stream ticket with passcode" "200" -X POST "$URL/api/stream-ticket" -H 'Content-Type: application/json' \
-    --data @- < <(env_value RUN_PASSCODE |
-      python3 -c 'import json,sys; print(json.dumps({"purpose": "explore", "passcode": sys.stdin.read()}))')
+  check "stream ticket" "200" -X POST "$URL/api/stream-ticket" -H 'Content-Type: application/json' \
+    --data '{"purpose": "explore"}'
   TICKET="$(json_field 'd["ticket"]' 2>/dev/null || true)"   # one-time, 60 s
   if [[ -n "$TICKET" ]]; then
     log "live explore run (streams up to 15 min)..."

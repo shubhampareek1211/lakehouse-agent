@@ -8,7 +8,7 @@ import mcp_server.databricks_client as dbc
 def test_history_is_served_from_cache_until_the_app_writes(monkeypatch):
     import agent.orchestrator as orch
     calls = []
-    monkeypatch.setattr(orch, "history", lambda limit: calls.append(limit) or [{"run_id": "x"}])
+    monkeypatch.setattr(orch, "history", lambda limit, *filters: calls.append(limit) or [{"run_id": "x"}])
     app_mod._cache.clear()
     c = TestClient(app_mod.app)
     for _ in range(5):

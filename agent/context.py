@@ -37,8 +37,8 @@ def _now() -> str:
 # (created -> building would let a build skip confirmation), and end in 'resolved' (fixed in dev, nothing promoted).
 TRANSITIONS: dict[str, set[str]] = {
     "created": {"awaiting_spec_confirmation", "spec_confirmed", "answered", "answered_unverified", "investigating",
-                "failed"},
-    "awaiting_spec_confirmation": {"spec_confirmed"},
+                "failed", "discarded"},
+    "awaiting_spec_confirmation": {"spec_confirmed", "discarded"},  # discarded: replaced by a newer spec, never built
     "spec_confirmed": {"spec_confirmed", "building"},
     "building": {"awaiting_approval", "escalated", "failed"},
     "investigating": {"awaiting_approval", "escalated", "failed"},
@@ -108,10 +108,11 @@ class RunContext:
 
     async def event(self, kind: str, payload: dict) -> None:
         """Record one timeline event and stream it to the UI."""
-        self._events.append({"run_id": self.run_id, "seq": self._next(), "ts": _now(), "kind": kind,
+        ts = _now()
+        self._events.append({"run_id": self.run_id, "seq": self._next(), "ts": ts, "kind": kind,
                              "payload": payload})
         if self.emit:
-            await self.emit({"type": kind, "round": self.round, **payload})
+            await self.emit({"type": kind, "round": self.round, "ts": ts, **payload})
 
     def set_status(self, status: str, **extra) -> None:
         if status not in TRANSITIONS.get(self.status, set()):

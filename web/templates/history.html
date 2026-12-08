@@ -1,8 +1,42 @@
 {% extends "base.html" %}
-{% block title %}History &middot; Lakehouse Agent{% endblock %}
+{% block title %}History, Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>History</h1>
-<table class="runs"><thead><tr><th>When (UTC)</th><th>Mode</th><th>Status</th><th>Request</th><th>Rounds</th>
-  <th>Tokens</th><th>Cost</th><th>Time</th><th>Trace</th></tr></thead><tbody id="runs"></tbody></table>
+<div class="page-head">
+  <h1>History</h1>
+  <p class="lead">Every build, question and ops run, newest first. Replay plays a stored run back event by event, with no passcode and no cost.</p>
+</div>
+<form class="panel-head" id="filters" role="search" aria-label="Filter runs">
+  <div class="seg" role="group" aria-label="Mode">
+    {% for value, label in [("", "All"), ("build", "Builds"), ("explore", "Questions"), ("ops", "Ops")] %}
+    <button type="button" class="chip" data-mode="{{ value }}" aria-pressed="false">{{ label }}</button>
+    {% endfor %}
+  </div>
+  <div class="row">
+    <label class="label" for="st">Status</label>
+    <select id="st" class="input" name="status"><option value="">Any</option></select>
+    <input id="hq" class="input" type="search" name="q" aria-label="Search runs" placeholder="Search requests or tables">
+  </div>
+</form>
+<section class="panels" aria-label="Runs" id="runsPanel">
+  <div class="pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading runs</span></div>
+</section>
+<section class="panels hidden" aria-labelledby="rp-h" id="replayPanel">
+  <div class="pad-s panel-head">
+    <div><h2 id="rp-h">Replay</h2><span class="measured cool" id="rpId"></span></div>
+    <div class="row">
+      <button type="button" class="btn" id="rpToggle">Pause</button>
+      <button type="button" class="btn" id="rpRestart">Restart</button>
+      <div class="seg" role="group" aria-label="Speed">
+        <button type="button" class="chip" data-speed="1" aria-pressed="true">1×</button>
+        <button type="button" class="chip" data-speed="4" aria-pressed="false">4×</button>
+      </div>
+    </div>
+  </div>
+  <div class="pad stack-s">
+    <div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-label="Replay progress" id="rpTrack"><span></span></div>
+    <span class="label" id="rpCount"></span>
+    <ol class="trail" id="rpTrail"></ol>
+  </div>
+</section>
 {% endblock %}
 {% block scripts %}<script>initHistory();</script>{% endblock %}

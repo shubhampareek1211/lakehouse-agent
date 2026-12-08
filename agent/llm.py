@@ -55,6 +55,14 @@ class Usage:
             total += t["in"] / 1e6 * p["input"] + t["out"] / 1e6 * p["output"]
         return round(total, 4)
 
+    @classmethod
+    def priced(cls, usage: dict | None) -> dict | None:
+        """A stored usage dict with `dollars` filled from today's config/prices.yaml when the run recorded none
+        (runs made before the prices were filled in keep their token counts)."""
+        if not usage or usage.get("dollars") is not None or not usage.get("tokens"):
+            return usage
+        return {**usage, "dollars": cls(tokens=usage["tokens"]).dollars()}
+
     def as_dict(self) -> dict:
         return {"tokens": self.tokens, "total_tokens": self.total_tokens, "dollars": self.dollars(),
                 "llm_seconds": round(self.llm_seconds, 1)}

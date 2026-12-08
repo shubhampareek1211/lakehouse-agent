@@ -1,42 +1,49 @@
 {% extends "base.html" %}
-{% block title %}Ops &middot; Lakehouse Agent{% endblock %}
+{% block title %}Ops, Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>Ops: incidents in the dev pipeline</h1>
-<div class="panel">
-  <h2>1 &middot; Break something (dev only)</h2>
-  <p class="muted">Lands a damaged copy of a real January 2024 TLC file in the <b>dev</b> source volume and starts a dev
-    pipeline update, as a scheduled load would. Prod is never touched. Inject and reset start billable dev pipeline
-    updates, so they need the approval passcode. Reset removes every injected file and fully refreshes dev.</p>
-  <div class="row">
-    <select id="faultType">
-      {% for f in fault_types %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
-    </select>
-    <input id="opsPasscode" type="password" placeholder="Approval passcode">
-    <button id="injectBtn">Inject fault</button>
-    <button id="resetBtn" class="secondary">Reset dev data</button>
-  </div>
-  <div id="opsOut"></div>
+<div class="page-head">
+  <h1>Ops drills</h1>
+  <p class="lead">Plant a known fault in dev data, then let the agent find it and fix it in dev. Prod is never touched here.</p>
 </div>
-<div class="panel">
-  <h2>Dev pipeline</h2>
-  <div id="opsStatus" class="muted">Loading&hellip;</div>
-  <div class="row"><button id="refreshBtn" class="secondary">Refresh</button></div>
+<div id="health">
+  <section class="panel pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading pipeline health</span></section>
 </div>
-<div class="panel">
-  <h2>2 &middot; Investigate</h2>
-  <p class="muted">The agent reads the dev pipeline's status, event log and tables, names the fault with evidence and
-    proposes a patch to the dev silver file. Code checks the diagnosis against its own measurements, runs the patch in
-    dev and measures the symptom; then you approve or reject on the run page.</p>
-  <textarea id="opsReq" rows="2">{{ ops_request }}</textarea>
-  <div class="row">
-    <input id="passcode" type="password" placeholder="Passcode for live runs">
-    <label><input id="critic" type="checkbox" checked> use critic</label>
-    <button id="investigateBtn">Investigate</button>
-  </div>
-</div>
-<div id="runPanel" class="panel hidden">
-  <h2>Run <a id="runLink"></a></h2>
-  <div id="timeline" class="timeline"></div>
+<div class="split wide-right">
+  <section class="panels" aria-labelledby="lab-h">
+    <div class="pad stack-s"><h2 id="lab-h">Plant a fault</h2><p>Copies a real January 2024 file into the dev source with one problem in it, starts a dev update as a scheduled load would, and records what was planted.</p></div>
+    <fieldset class="choices">
+      <legend class="sr">Fault type</legend>
+      {% for id, label, what in faults %}
+      <label class="choice{% if loop.first %} on{% endif %}"><input type="radio" name="fault" value="{{ id }}"{% if loop.first %} checked{% endif %}><span class="stack-xs"><span>{{ label }} <span class="measured cool">{{ id }}</span></span><span class="label">{{ what }}</span></span></label>
+      {% endfor %}
+    </fieldset>
+    <div class="pad stack-s">
+      <div class="field person-field"><label for="opsPasscode">Approval passcode</label>
+        <input id="opsPasscode" class="input" type="password" name="approval_passcode" autocomplete="off" aria-describedby="opsPasscode-help">
+        <span id="opsPasscode-help" class="help">Planting and resetting start billable dev pipeline updates.</span></div>
+      <div class="row"><button type="button" class="btn" id="injectBtn">Plant fault</button><button type="button" class="btn" id="resetBtn">Reset dev data</button></div>
+      <p class="label">Reset deletes every planted file, restores the dev silver file and runs a full refresh of dev. It is billable and takes several minutes.</p>
+      <div id="opsOut" role="status"></div>
+    </div>
+    <div class="stack-s">
+      <div class="pad-s"><h3>Planted, not yet reset</h3></div>
+      <div id="planted"><div class="pad-s"><span class="skel"></span></div></div>
+    </div>
+  </section>
+  <section class="panels" aria-labelledby="inv-h">
+    <div class="pad stack-s">
+      <h2 id="inv-h">Investigate</h2>
+      <p>The agent reads the event log, expectations and profiles, names the fault with evidence, patches dev <span class="measured">silver/trips.sql</span> and shows the symptom is gone. Then you sign off on the run page.</p>
+      <div class="field"><label for="opsReq">What are you seeing?</label><textarea id="opsReq" class="input" name="symptom" rows="2">{{ ops_request }}</textarea></div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="critic" checked><span>Ask the critic for a second read</span></label>
+        <button type="button" class="btn primary" id="investigateBtn">Investigate</button>
+      </div>
+      <span id="invHelp" class="help">Reads dev only and patches dev only. Uses cloud credits; a few minutes.</span>
+    </div>
+    <div class="pad hidden" id="invStream"><ol class="trail" aria-label="Investigation" id="trail"></ol></div>
+    <div class="pad stack-s hidden" id="invDone"></div>
+  </section>
 </div>
 {% endblock %}
 {% block scripts %}<script>initOps();</script>{% endblock %}

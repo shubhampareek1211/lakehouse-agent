@@ -45,7 +45,7 @@ def test_inject_is_off_with_the_kill_switch_and_busy_pipeline_is_409(c, monkeypa
 
 def test_status_lists_active_faults_and_the_dev_pipeline(c, monkeypatch):
     monkeypatch.setattr(faults, "active_faults", lambda: [{"fault_type": "null_spike", "file": "/x/fault_1.parquet"}])
-    monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda: {"state": "IDLE", "updates": []})
+    monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda which="dev": {"state": "IDLE", "updates": []})
     s = c.get("/api/ops/status").json()
     assert s["faults"][0]["fault_type"] == "null_spike" and s["dev"]["state"] == "IDLE"
     assert s["fault_types"] == list(faults.FAULT_TYPES)
@@ -55,7 +55,7 @@ def test_status_survives_a_warehouse_error(c, monkeypatch):
     def broken():
         raise RuntimeError("warehouse down")
     monkeypatch.setattr(faults, "active_faults", broken)
-    monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda: {"error": "x"})
+    monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda which="dev": {"error": "x"})
     s = c.get("/api/ops/status").json()
     assert s["faults"] == [] and "faults_error" in s
 

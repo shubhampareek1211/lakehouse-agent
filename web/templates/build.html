@@ -1,28 +1,86 @@
 {% extends "base.html" %}
-{% block title %}Build &middot; Lakehouse Agent{% endblock %}
+{% block title %}Build, Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>Build a dataset</h1>
-<div class="panel">
-  <label for="req">What table do you need?</label>
-  <textarea id="req" rows="4">{{ samples.build }}</textarea>
-  <div class="row">
-    <input id="passcode" type="password" placeholder="Passcode for live runs">
-    <button id="specBtn">1 &middot; Extract spec</button>
-  </div>
+<div class="page-head">
+  <h1>Build a gold table</h1>
+  <p class="lead">Describe it, confirm the rules, and the agents build it in dev. Nothing reaches prod until you sign.</p>
 </div>
-<div id="specPanel" class="panel hidden">
-  <h2>Confirm the spec</h2>
-  <p class="muted">Each constraint becomes a deterministic check. Edit the JSON if something is wrong.</p>
-  <div id="problems"></div>
-  <textarea id="specJson" rows="18" class="mono"></textarea>
-  <div class="row">
-    <label><input id="critic" type="checkbox" checked> use critic</label>
-    <button id="buildBtn">2 &middot; Confirm and build</button>
+<ol class="steps panels" aria-label="Progress" id="steps">
+  <li data-step="1" aria-current="step"><span class="n">Step 1</span><span class="t">Describe the table</span></li>
+  <li data-step="2"><span class="n">Step 2</span><span class="t">Confirm the spec</span></li>
+  <li data-step="3"><span class="n">Step 3</span><span class="t">Build in dev</span></li>
+  <li data-step="4"><span class="n">Step 4</span><span class="t">You approve</span></li>
+</ol>
+<div class="split">
+  <div class="stack">
+    <section class="panel pad stack-s" aria-labelledby="req-h">
+      <h2 id="req-h">Describe the table</h2>
+      <div class="field">
+        <label for="req">What should the table hold?</label>
+        <textarea id="req" class="input" name="request" rows="4">{{ samples.build }}</textarea>
+      </div>
+      <div class="try"><span>Try</span>
+        {% for label, text in try.build %}<button type="button" class="btn text" data-try="req" data-text="{{ text }}">{{ label }}</button>{% endfor %}
+      </div>
+      <div class="stack-xs">
+        <div class="row"><button type="button" class="btn primary" id="specBtn">Read my request</button></div>
+        <span id="specHelp" class="help">The agent turns your words into a spec you can check before anything is built. About 30 seconds.</span>
+      </div>
+    </section>
+
+    <section class="stack-s hidden" id="specPanel" aria-labelledby="spec-h">
+      <div class="page-head">
+        <h2 id="spec-h">Here’s what the agents will build</h2>
+        <p>Read it once. If it matches what you asked for, <b>Confirm and build</b> is your sign-off. If not, change your request above and read it again.</p>
+      </div>
+      <div id="staleNote" class="note warn hidden" role="status">Your request changed since this spec was made. <button type="button" class="btn text" id="reextract">Read the new request</button></div>
+      <div id="problems"></div>
+      <div id="specForm" class="panels"></div>
+      <div id="specJsonWrap" class="field hidden"><label for="specJson">The spec as JSON. Edits here are what gets built.</label>
+        <textarea id="specJson" class="input mono" rows="18" spellcheck="false"></textarea></div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="critic" checked><span>Ask the critic for a second read</span></label>
+        <button type="button" class="btn text" id="jsonToggle" aria-expanded="false">Edit as JSON</button>
+      </div>
+      <div class="stack-xs">
+        <div class="row"><button type="button" class="btn primary sign" id="buildBtn">Confirm and build</button></div>
+        <span id="confirmHelp" class="help">Builds in dev only. Nothing reaches prod until you approve the finished table.</span>
+      </div>
+    </section>
+
+    <section class="stack-s hidden" id="buildPanel" aria-labelledby="b-h">
+      <div class="panel-head">
+        <div class="row"><h2 id="b-h">Build in dev</h2><span class="chip cool" id="liveChip">Starting</span></div>
+        <a class="measured" id="runLink" href="#"></a>
+      </div>
+      <div class="panels cols-4">
+        <div class="cell"><span class="label">Checks passed</span><span class="reading" id="mChecks">0</span><span class="label" id="mChecksOf"></span></div>
+        <div class="cell"><span class="label">Round</span><span class="reading-s" id="mRound">1</span><span class="label">of 3</span></div>
+        <div class="cell"><span class="label">Tokens</span><span id="mTokens"><span class="fill">from the run record</span></span><span class="label">of {{ "{:,}".format(token_budget) }}</span></div>
+        <div class="cell"><span class="label">Elapsed</span><span id="mElapsed"><span class="fill">from the run record</span></span></div>
+      </div>
+      <ol class="trail panel pad" aria-label="Build events" id="trail"></ol>
+    </section>
   </div>
-</div>
-<div id="runPanel" class="panel hidden">
-  <h2>Run <a id="runLink"></a></h2>
-  <div id="timeline" class="timeline"></div>
+  <aside class="stack-s">
+    <section class="panels" aria-labelledby="who-h">
+      <div class="pad-s"><h2 id="who-h">Who does what</h2></div>
+      <div class="pad-s"><dl class="facts">
+        <dt class="cool">Builder</dt><dd>Gemini writes the SQL, docs and expectations.</dd>
+        <dt class="cool">Checker</dt><dd>Code runs every check on the warehouse, then on the dev pipeline.</dd>
+        <dt class="cool">Critic</dt><dd>A second model (Gemini 3.1 Pro) reads the result against your spec.</dd>
+        <dt class="person">You</dt><dd>Confirm the spec, then approve or reject the promotion.</dd>
+      </dl></div>
+    </section>
+    <section class="panels" aria-labelledby="run-h">
+      <div class="pad-s"><h2 id="run-h">This run</h2></div>
+      <div class="pad-s"><dl class="facts">
+        <dt>Status</dt><dd id="runStatus"><span class="chip">Not started</span></dd>
+        <dt>Budget</dt><dd class="measured">{{ "{:,}".format(token_budget) }} tokens</dd>
+        <dt>Cost</dt><dd id="runCost"><span class="fill">from the run record</span></dd>
+      </dl></div>
+    </section>
+  </aside>
 </div>
 {% endblock %}
 {% block scripts %}<script>initBuild();</script>{% endblock %}

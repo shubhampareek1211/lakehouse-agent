@@ -4,21 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Lakehouse Agent{% endblock %}</title>
+  <meta name="description" content="An AI data engineer for a Databricks lakehouse: it builds governed tables in dev, investigates pipeline incidents and answers questions, and nothing reaches prod until a person signs.">
+  <link rel="preload" href="/static/fonts/host-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/style.css?v={{ static_v }}">
 </head>
 <body>
-  <header class="top">
-    <a class="brand" href="/">Lakehouse Agent</a>
-    <nav>
-      <a href="/build">Build</a>
-      <a href="/explore">Explore</a>
-      <a href="/ops">Ops</a>
-      <a href="/history">History</a>
-    </nav>
-  </header>
-  <main>{% block content %}{% endblock %}</main>
-  <footer>NYC TLC yellow-taxi lakehouse on Azure Databricks &middot; catalog <code>{{ catalog }}</code> &middot;
-    nothing reaches prod without a human</footer>
+  <header class="top"><div class="wrap">
+    <div class="top-l">
+      <a class="brand" href="/" aria-label="Lakehouse Agent, home">Lakehouse Agent</a>
+      <nav class="nav" aria-label="Main">
+        {% for key, href, label in [("home", "/", "Home"), ("build", "/build", "Build"), ("explore", "/explore", "Explore"), ("ops", "/ops", "Ops"), ("history", "/history", "History")] %}
+        <a href="{{ href }}"{% if active == key %} aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </nav>
+    </div>
+    <dl class="meta"><dt>Catalog</dt><dd class="measured cool" id="catalog">{{ catalog }}</dd></dl>
+  </div></header>
+  <main class="wrap">{% block content %}{% endblock %}</main>
+  <footer><div class="wrap"><span>NYC TLC yellow-taxi lakehouse on Azure Databricks.</span><span>Nothing reaches prod until a person signs.</span></div></footer>
+  <p class="sr" id="announce" aria-live="polite"></p>
   <script src="/static/app.js?v={{ static_v }}"></script>
   {% block scripts %}{% endblock %}
 </body>

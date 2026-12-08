@@ -375,13 +375,33 @@ def load_summary(run_id: str) -> dict:
     return RunContext.load(run_id).summary()
 
 
-def history(limit: int = 50) -> list[dict]:
+def history(limit: int = 50, before: str | None = None, mode: str | None = None, status: str | None = None,
+            q: str | None = None) -> list[dict]:
+    """Newest runs first. `before` (a ts from an earlier page) pages back; mode/status/q filter (q: words in the
+    request or result, case-insensitive). Values are bound as parameters."""
+    from agent.llm import Usage
+    where, params = [], {}
+    if before:
+        where.append("ts < CAST(:before AS TIMESTAMP)")
+        params["before"] = before
+    if mode:
+        where.append("mode = :mode")
+        params["mode"] = mode
+    if status:
+        where.append("status = :status")
+        params["status"] = status
+    else:
+        where.append("status <> 'discarded'")  # drafts replaced by a newer spec; shown only when asked for
+    if q and q.strip():
+        where.append("lower(payload) LIKE :q")
+        params["q"] = f"%{q.strip().lower()[:100]}%"
+    cond = f"WHERE {' AND '.join(where)} " if where else ""
     rows = client().sql(f"SELECT run_id, mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
-                        f"ORDER BY ts DESC LIMIT {int(limit)}", max_rows=limit).rows
+                        f"{cond}ORDER BY ts DESC LIMIT {int(limit)}", params or None, max_rows=limit).rows
     out = []
-    for run_id, mode, status, ts, payload in rows:
+    for run_id, mode_, status_, ts, payload in rows:
         p = json.loads(payload)
-        out.append({"run_id": run_id, "mode": mode, "status": status, "ts": ts, "request": p.get("request", "")[:200],
-                    "rounds": p.get("rounds"), "usage": p.get("usage"), "seconds": p.get("seconds"),
+        out.append({"run_id": run_id, "mode": mode_, "status": status_, "ts": ts, "request": p.get("request", "")[:200],
+                    "rounds": p.get("rounds"), "usage": Usage.priced(p.get("usage")), "seconds": p.get("seconds"),
                     "trace_url": (p.get("result") or {}).get("trace_url")})
     return out

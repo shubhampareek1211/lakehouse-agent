@@ -32,7 +32,9 @@ even in a dry run.
     about 5 to 15 s.
   - `--memory 1Gi --cpu 1 --concurrency 80 --cpu-boost`.
   - `--allow-unauthenticated`. The app has its own gates:
-    - `RUN_PASSCODE` for live runs, with a daily cap and a kill switch.
+    - Live runs (build, explore, ops investigation) need no passcode since 12/6, by the owner's decision: the daily
+      cap (`MAX_LIVE_RUNS_PER_DAY`) and the kill switch (`AGENT_KILL_SWITCH`) are the gates. `RUN_PASSCODE` is
+      still deployed but unused.
     - `APPROVE_PASSCODE` for approve, reject and rollback.
     - `MCP_TOKEN` for `/mcp`.
 
@@ -131,12 +133,12 @@ After step 7, every push to `main` deploys. Avoid pushing during a live run: see
 |-------|----------|------|
 | `GET /health` | 200 `{"ok": true}` | free |
 | `GET /`, `/static/app.js` | 200 | free |
-| stream ticket with a wrong run passcode | 403, rejected before any Databricks call | free |
+| stream ticket for an unknown purpose | 400, rejected before any Databricks call | free |
 | approve with a wrong approval passcode | 403 (503 if approvals are disabled) | free |
 | `/mcp` without a token, or with a wrong token | 401 | free |
 | `/mcp` with `MCP_TOKEN`: `tools/list` | 200 with the tool list | free |
 | `GET /api/runs`, `/api/runs/<newest>`, `/runs/<newest>` without a passcode (replay) | 200 with events | warehouse wake-up |
-| `--live`: stream ticket with `RUN_PASSCODE`, then a live explore run | stream ends without an `error` event | Vertex + warehouse |
+| `--live`: stream ticket, then a live explore run | stream ends without an `error` event | Vertex + warehouse |
 
 Manual check for the demo:
 
@@ -186,7 +188,7 @@ Live runs then return 503. Replay keeps working.
   - Vertex tokens (Gemini, DeepSeek).
   - The Databricks SQL warehouse and pipelines.
 
-  `RUN_PASSCODE`, `MAX_LIVE_RUNS_PER_DAY` and `AGENT_KILL_SWITCH` gate these. Public replay endpoints read
+  `MAX_LIVE_RUNS_PER_DAY` and `AGENT_KILL_SWITCH` gate these (live runs need no passcode since 12/6). Public replay endpoints read
   `agent_ops`, so a crawler can wake the serverless warehouse. Responses are cached in process for up to
   30 minutes per key, and the warehouse auto-stops.
 - **Budget alert**: set one on the billing account. Pulse's outage on 2026-11-29 was a closed billing account: the

@@ -61,7 +61,7 @@ MAX_RESULT_CHARS = 8000
 MCP_TOKEN = _opt("MCP_TOKEN")
 RUN_PASSCODE = _opt("RUN_PASSCODE")
 APPROVE_PASSCODE = _opt("APPROVE_PASSCODE")  # separate secret for approve/reject/rollback; unset = approvals disabled
-MAX_LIVE_RUNS_PER_DAY = int(_opt("MAX_LIVE_RUNS_PER_DAY", "20"))
+MAX_LIVE_RUNS_PER_DAY = int(_opt("MAX_LIVE_RUNS_PER_DAY", "30"))
 KILL_SWITCH = _opt("AGENT_KILL_SWITCH", "false").lower() == "true"
 
 

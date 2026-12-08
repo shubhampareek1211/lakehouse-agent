@@ -1,14 +1,38 @@
 {% extends "base.html" %}
-{% block title %}Explore &middot; Lakehouse Agent{% endblock %}
+{% block title %}Explore, Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>Ask about the data</h1>
-<div class="panel">
-  <textarea id="q" rows="3">{{ samples.explore }}</textarea>
-  <div class="row">
-    <input id="passcode" type="password" placeholder="Passcode for live runs">
-    <button id="askBtn">Ask</button>
-  </div>
+<div class="page-head">
+  <h1>Ask the lakehouse</h1>
+  <p class="lead">Answers come from read-only SQL, and code runs the evidence query again before you see a number.</p>
 </div>
-<div id="runPanel" class="panel hidden"><div id="timeline" class="timeline"></div></div>
+<div class="split explore">
+  <div class="stack">
+    <section class="panel pad stack-s" aria-labelledby="q-h">
+      <h2 id="q-h" class="sr">Your question</h2>
+      <div class="field"><label for="q">Question</label><textarea id="q" class="input" name="question" rows="3">{{ samples.explore }}</textarea></div>
+      <div class="try"><span>Try</span>
+        {% for label, text in try.explore %}<button type="button" class="btn text" data-try="q" data-text="{{ text }}">{{ label }}</button>{% endfor %}
+      </div>
+      <div class="stack-xs">
+        <div class="row"><button type="button" class="btn primary" id="askBtn">Ask</button></div>
+        <span id="askHelp" class="help">Uses cloud credits; about a minute.</span>
+      </div>
+    </section>
+    <div id="answerArea"></div>
+  </div>
+  <aside class="stack-s explore-aside">
+    <section class="panels" aria-labelledby="v-h">
+      <div class="pad-s"><h2 id="v-h">What verified means</h2></div>
+      <div class="pad-s stack-s">
+        <p>The agent hands back its numbers with one evidence query. Code runs that query again and compares each number.</p>
+        <dl class="facts"><dt><span class="chip ok">Verified</span></dt><dd>Every number matched.</dd><dt><span class="chip warn">Not verified</span></dt><dd>Shown, with a warning for you to read.</dd></dl>
+      </div>
+    </section>
+    <section class="panels recent" aria-labelledby="r-h">
+      <div class="pad-s"><h2 id="r-h">Recent questions</h2></div>
+      <div class="pad-s stack-s" id="recent"><span class="skel"></span><span class="skel"></span><span class="sr">Loading recent questions</span></div>
+    </section>
+  </aside>
+</div>
 {% endblock %}
 {% block scripts %}<script>initExplore();</script>{% endblock %}

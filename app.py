@@ -3,11 +3,15 @@
 Pages:  /  (what it is, who it's for, how to use)   /build   /explore   /ops   /history   /runs/{id}
 API:    POST /api/spec                 extract a typed spec from a request (passcode)
         POST /api/runs/{id}/confirm    store the human-confirmed spec (passcode)
-        GET  /api/runs/{id}/build      SSE: run the generator/critic loop (passcode); the run executes inside this
-                                       request, because Cloud Run throttles CPU once a response has returned
+        GET  /api/runs/{id}/build      SSE: start the generator/critic loop (passcode) and stream it; the service runs
+                                       with CPU always on, so the run continues if the browser goes away
         GET  /api/explore              SSE: answer a data question (passcode)
-        GET  /api/runs, /api/runs/{id} history and one run's full record (no passcode: replay is free), including
-                                       the exact prod file an approval would ship and its artifact_hash
+        GET  /api/streams/{sid}?after=N  watch or resume a live run (no passcode: watching spends nothing); runs
+                                       execute as background tasks, never tied to a connection
+        GET  /api/live, /api/home      live streams in this process; the home page's summary of the newest results
+        GET  /api/runs, /api/runs/{id} history (filters mode/status/q, paging with before=<ts>) and one run's full
+                                       record (no passcode: replay is free), including the exact prod file an
+                                       approval would ship and its artifact_hash
         POST /api/runs/{id}/approve | /reject | /rollback
                                        human decision (APPROVE_PASSCODE, separate from the run passcode); approve
                                        must send the artifact_hash it was shown and promotes to prod
@@ -29,6 +33,7 @@ import secrets
 import sys
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
@@ -56,6 +61,27 @@ SAMPLES = {
              "snake_case column names.",
     "explore": "How many trips in March 2024 had a negative fare, and what share of all March trips is that?",
 }
+# "Try" buttons under the request box: (label, request). The first of each is SAMPLES' default text.
+TRY = {
+    "build": [("Airport pickups by day", SAMPLES["build"]),
+              ("Trips by borough and month", "Create a monthly table by pickup borough for January to June 2024 with "
+               "the number of trips, total fare revenue, average fare per mile, and the share of trips paid by credit "
+               "card."),
+              ("Demand by hour", "Create a table hourly_demand_by_borough of taxi demand by hour of day and pickup "
+               "borough for January to June 2024, with the trip count and the average trip distance.")],
+    "explore": [("Negative fares in March", SAMPLES["explore"]),
+                ("Busiest borough in February", "Which pickup borough had the most trips in February 2024, and how "
+                 "many?"),
+                ("Card share in Q1", "What share of trips in January to March 2024 were paid by credit card?")],
+}
+# Ops page: what each planted fault does, in words (agent/faults.py make_fault).
+FAULT_INFO = {
+    "schema_drift": ("Schema drift", "tip_amount is renamed to tip_amt and a new column appears in one file"),
+    "type_change": ("Type change", "fare_amount arrives as text in one file"),
+    "duplicate_file": ("Duplicate file", "the same trips land a second time under a new file name"),
+    "null_spike": ("Null spike", "30% of PULocationID values are missing in one file"),
+    "bad_join_key": ("Bad join key", "PULocationID values that match no taxi zone"),
+}
 
 
 @app.middleware("http")
@@ -74,12 +100,11 @@ async def mcp_auth(request: Request, call_next):
 
 
 # ------------------------------------------------------------------------------------------------- guards
-def _check_live(passcode: str | None) -> None:
-    """Live runs spend credits: passcode, kill switch and a daily cap."""
+def _check_live(passcode: str | None = None) -> None:
+    """Live runs spend credits. Since 12/6 (decided by the project owner) they need no passcode: the kill switch and
+    the daily cap are the gates. Approvals keep their own passcode (_check_approver). `passcode` is ignored."""
     if config.KILL_SWITCH:
         raise HTTPException(503, "Live runs are switched off. Replay a recorded run from History.")
-    if not config.RUN_PASSCODE or not hmac.compare_digest(passcode or "", config.RUN_PASSCODE):
-        raise HTTPException(403, "Wrong or missing passcode. Recorded runs can be replayed from History without one.")
     from mcp_server.databricks_client import client
     # Each spec extraction / explore writes one 'created' row and each build one 'building' row, at start.
     n = client().scalar(f"SELECT count(*) FROM {config.AGENT_OPS}.runs "
@@ -96,45 +121,129 @@ def _check_approver(passcode: str | None) -> None:
         raise HTTPException(403, "Wrong or missing approval passcode.")
 
 
-_background: set[asyncio.Task] = set()  # runs whose browser went away keep a strong reference until they finish
+_background: set[asyncio.Task] = set()  # running streams keep a strong reference until they finish
+
+# Live runs are not tied to a connection. Each run executes as a background task that appends its events to an
+# in-memory log; any number of subscribers read it (the Build page, the home page, a reloaded tab), and a dropped
+# connection resumes after the last event it showed (?after=N or Last-Event-ID). Starting a run needs a ticket
+# (passcode); watching one does not: it spends nothing, and the same events are public replay once flushed.
+STREAM_KEEP_S = 1800   # finished streams stay readable this long (then the run page reads agent_ops)
+MAX_STREAMS = 50
 
 
-def _sse(work) -> StreamingResponse:
-    """Run `work(emit)` and stream its events as server-sent events. A client disconnect does NOT cancel the run:
-    it finishes (and records its final status) on its own; the History page shows the result."""
-    queue: asyncio.Queue = asyncio.Queue()
+class LiveStream:
+    def __init__(self, mode: str, run_id: str | None = None):
+        self.sid = secrets.token_urlsafe(9)
+        self.mode, self.run_id = mode, run_id
+        self.events: list[dict] = []
+        self.done, self.started, self.ended = False, time.time(), None
+        self.cond = asyncio.Condition()
 
-    async def emit(event: dict) -> None:
-        await queue.put(event)
+    async def add(self, event: dict) -> None:
+        ev = {**event}
+        ev.setdefault("ts", datetime.now(timezone.utc).isoformat())
+        if ev.get("type") == "run" and ev.get("run_id"):
+            self.run_id = ev["run_id"]
+        async with self.cond:
+            ev["i"] = len(self.events) + 1
+            self.events.append(ev)
+            self.cond.notify_all()
+
+    def view(self) -> dict:
+        last = next((e for e in reversed(self.events) if e.get("type") not in ("tool_result", "end")), None)
+        return {"sid": self.sid, "mode": self.mode, "run_id": self.run_id, "done": self.done, "n": len(self.events),
+                "started": self.started, "last": last}
+
+
+_streams: "OrderedDict[str, LiveStream]" = OrderedDict()
+
+
+def _prune_streams() -> None:
+    now = time.time()
+    for sid in [k for k, v in _streams.items() if v.done and v.ended and now - v.ended > STREAM_KEEP_S]:
+        _streams.pop(sid, None)
+    while len(_streams) > MAX_STREAMS:
+        oldest = next((k for k, v in _streams.items() if v.done), None)
+        if oldest is None:
+            break
+        _streams.pop(oldest)
+
+
+def _start_stream(mode: str, work, run_id: str | None = None) -> LiveStream:
+    """Start `work(emit)` as a background task feeding a new LiveStream. A failure becomes an error event."""
+    _prune_streams()
+    st = LiveStream(mode, run_id)
 
     async def runner():
         try:
-            await work(emit)
+            await work(st.add)
         except Exception as e:
             log.exception("run failed")
-            await queue.put({"type": "error", "message": f"{type(e).__name__}: {str(e)[:400]}"})
+            await st.add({"type": "error", "message": f"{type(e).__name__}: {str(e)[:400]}"})
         finally:
-            await queue.put({"type": "end"})
+            await st.add({"type": "end"})
+            st.done, st.ended = True, time.time()
 
-    async def stream():
-        task = asyncio.create_task(runner())
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=15)
-                except asyncio.TimeoutError:
-                    yield ": keep-alive\n\n"
-                    continue
-                yield f"data: {json.dumps(event, default=str)}\n\n"
-                if event["type"] == "end":
-                    break
-        finally:
-            if not task.done():
-                _background.add(task)
-                task.add_done_callback(_background.discard)
+    task = asyncio.create_task(runner())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    _streams[st.sid] = st
+    return st
 
-    return StreamingResponse(stream(), media_type="text/event-stream",
+
+def _live_for(run_id: str) -> LiveStream | None:
+    return next((v for v in reversed(_streams.values()) if v.run_id == run_id), None)
+
+
+def _subscribe(st: LiveStream, after: int = 0) -> StreamingResponse:
+    """Server-sent events of one stream from event number `after` + 1: first a `stream` event (sid, mode, run id;
+    no SSE id, so Last-Event-ID keeps pointing at real events), then each event with `id: <i>`, ending at `end`."""
+    async def gen():
+        hello = {"type": "stream", "sid": st.sid, "mode": st.mode, "run_id": st.run_id, "after": after}
+        yield f"data: {json.dumps(hello)}\n\n"
+        i = max(0, after)
+        while True:
+            async with st.cond:
+                if len(st.events) <= i:
+                    try:
+                        await asyncio.wait_for(st.cond.wait(), timeout=15)
+                    except asyncio.TimeoutError:
+                        pass
+                new = st.events[i:]
+            if not new:
+                yield ": keep-alive\n\n"
+                continue
+            for ev in new:
+                i = ev["i"]
+                yield f"id: {i}\ndata: {json.dumps(ev, default=str)}\n\n"
+                if ev["type"] == "end":
+                    return
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _sse(work, mode: str, run_id: str | None = None) -> StreamingResponse:
+    return _subscribe(_start_stream(mode, work, run_id))
+
+
+@app.get("/api/streams/{sid}")
+async def api_stream(sid: str, request: Request, after: int = 0):
+    """Watch (or resume) a live run: events after number `after` (or the Last-Event-ID header), then live."""
+    st = _streams.get(sid)
+    if not st:
+        raise HTTPException(404, "This live stream has ended and expired. Open the run page for its full record.")
+    last = request.headers.get("last-event-id", "")
+    if last.isdigit():
+        after = max(after, int(last))
+    return _subscribe(st, after)
+
+
+@app.get("/api/live")
+async def api_live():
+    """Streams in this process, newest first: running ones, and finished ones still in memory."""
+    _prune_streams()
+    return [v.view() for v in reversed(_streams.values())]
 
 
 # ------------------------------------------------------------------------------------------------- pages
@@ -142,8 +251,9 @@ def _static_version() -> str:
     """Content hash of the front-end files. Pages link /static/app.js?v=<this>, so a browser never runs a cached
     app.js from an older deploy (that once sent approvals without the artifact hash)."""
     h = hashlib.sha256()
-    for f in sorted((WEB / "static").glob("*")):
-        h.update(f.read_bytes())
+    for f in sorted((WEB / "static").rglob("*")):  # files only: static/fonts/ is a folder
+        if f.is_file():
+            h.update(f.relative_to(WEB).as_posix().encode() + f.read_bytes())
     return h.hexdigest()[:12]
 
 
@@ -151,7 +261,7 @@ STATIC_V = _static_version()
 
 
 def _page(request: Request, name: str, **ctx) -> HTMLResponse:
-    resp = templates.TemplateResponse(request, name, {"samples": SAMPLES, "catalog": config.CATALOG,
+    resp = templates.TemplateResponse(request, name, {"samples": SAMPLES, "try": TRY, "catalog": config.CATALOG, "token_budget": config.TOKEN_BUDGET,
                                                       "static_v": STATIC_V, **ctx})
     resp.headers["Cache-Control"] = "no-cache"
     return resp
@@ -159,34 +269,38 @@ def _page(request: Request, name: str, **ctx) -> HTMLResponse:
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return _page(request, "index.html")
+    return _page(request, "index.html", active="home")
 
 
 @app.get("/build", response_class=HTMLResponse)
 async def build_page(request: Request):
-    return _page(request, "build.html")
+    return _page(request, "build.html", active="build")
 
 
 @app.get("/explore", response_class=HTMLResponse)
 async def explore_page(request: Request):
-    return _page(request, "explore.html")
+    return _page(request, "explore.html", active="explore")
 
 
 @app.get("/ops", response_class=HTMLResponse)
 async def ops_page(request: Request):
     from agent.faults import FAULT_TYPES
     from agent.ops import DEFAULT_REQUEST
-    return _page(request, "ops.html", fault_types=FAULT_TYPES, ops_request=DEFAULT_REQUEST)
+    faults = [(f, *FAULT_INFO.get(f, (f.replace("_", " ").capitalize(), ""))) for f in FAULT_TYPES]
+    return _page(request, "ops.html", active="ops", fault_types=FAULT_TYPES, faults=faults,
+                 ops_request=DEFAULT_REQUEST)
 
 
 @app.get("/history", response_class=HTMLResponse)
 async def history_page(request: Request):
-    return _page(request, "history.html")
+    return _page(request, "history.html", active="history")
 
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
 async def run_page(request: Request, run_id: str):
-    return _page(request, "run.html", run_id=run_id)
+    if not RUN_ID.fullmatch(run_id):
+        raise HTTPException(404, "run not found")
+    return _page(request, "run.html", run_id=run_id, active="ops" if run_id.startswith("ops_") else "history")
 
 
 # ------------------------------------------------------------------------------------------------- API
@@ -213,7 +327,40 @@ async def api_spec(body: SpecRequest):
         raise HTTPException(400, "Empty request")
     from agent.orchestrator import propose_spec
     ctx, problems = await propose_spec(body.request.strip())
-    return {"run_id": ctx.run_id, "spec": ctx.spec.model_dump(mode="json"), "problems": problems}
+    spec = ctx.spec.model_dump(mode="json")
+    name, note = await asyncio.to_thread(_free_name, spec["output_name"])
+    spec["output_name"] = name
+    return {"run_id": ctx.run_id, "spec": spec, "problems": problems, "name_note": note}
+
+
+def _free_name(name: str) -> tuple[str, str | None]:
+    """The spec's table name, or the first free `<name>_2` .. `<name>_9` when it is taken in prod (an existing gold
+    table or prod analyst file), so Confirm doesn't fail on a name the person never chose."""
+    from agent.promote import name_collision
+    from mcp_server.databricks_client import client
+    why = name_collision(name, client())
+    if not why:
+        return name, None
+    for k in range(2, 10):
+        cand = f"{name}_{k}"
+        if not name_collision(cand, client()):
+            return cand, f"{name} is taken ({why}), so this spec uses {cand}. Change it if you like."
+    return name, f"{name} is taken ({why}). Choose another table name."
+
+
+@app.post("/api/runs/{run_id}/discard")
+async def api_discard(run_id: str):
+    """Drop an unconfirmed spec draft (a newer extraction replaced it). Only drafts; nothing else changes."""
+    from agent.context import StateError, transition
+    if not RUN_ID.fullmatch(run_id):
+        raise HTTPException(404, "run not found")
+    try:
+        await asyncio.to_thread(transition, run_id, {"created", "awaiting_spec_confirmation"}, "discarded")
+    except StateError as e:
+        raise HTTPException(409, str(e))
+    except KeyError:
+        raise HTTPException(404, "run not found")
+    return {"status": "discarded"}
 
 
 @app.post("/api/runs/{run_id}/confirm")
@@ -290,7 +437,7 @@ async def api_build(run_id: str, ticket: str | None = None, critic: bool = True)
 
     async def work(emit):
         await run_build(run_id, ctx.spec, emit=emit, use_critic=critic, ctx=ctx)
-    return _sse(work)
+    return _sse(work, "build", run_id)
 
 
 @app.get("/api/explore")
@@ -300,7 +447,7 @@ async def api_explore(q: str, ticket: str | None = None):
 
     async def work(emit):
         await run_explore(q, emit=emit)
-    return _sse(work)
+    return _sse(work, "explore")
 
 
 # History/replay are public and must not keep the serverless warehouse awake (review item 8): responses are cached
@@ -311,11 +458,12 @@ _cache: "OrderedDict[str, tuple[int, float, int, object]]" = OrderedDict()
 RUN_ID = re.compile(r"[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}")
 
 
-def _cached(key: str, compute):
+def _cached(key: str, compute, fresh_s: float = 0):
+    """`fresh_s`: serve a hit younger than this even if the app wrote since (a live run writes all the time)."""
     from mcp_server.databricks_client import write_generation
     gen, now = write_generation(), time.monotonic()
     hit = _cache.get(key)
-    if hit and hit[0] == gen and now - hit[1] < CACHE_MAX_AGE_S:
+    if hit and (hit[0] == gen or now - hit[1] < fresh_s) and now - hit[1] < CACHE_MAX_AGE_S:
         _cache.move_to_end(key)
         status, value = hit[2], hit[3]
     else:
@@ -331,39 +479,140 @@ def _cached(key: str, compute):
     return value
 
 
+MODES = ("build", "explore", "ops")
+
+
 @app.get("/api/runs")
-async def api_runs(limit: int = 50):
+async def api_runs(limit: int = 50, before: str | None = None, mode: str | None = None, status: str | None = None,
+                   q: str | None = None):
+    """History, newest first. Filters: mode, status, q (words); `before` = the oldest ts already shown (paging)."""
+    from agent.context import TRANSITIONS
     from agent.orchestrator import history
     limit = max(1, min(limit, 200))
-    return await asyncio.to_thread(_cached, f"runs:{limit}", lambda: history(limit))
+    mode = mode if mode in MODES else None
+    statuses = set(TRANSITIONS) | {t for nxt in TRANSITIONS.values() for t in nxt}
+    status = status if status in statuses else None
+    if before and not re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T][\d:.]+", before):
+        raise HTTPException(400, "before must be a run timestamp")
+    q = (q or "").strip()[:100] or None
+    key = f"runs:{limit}:{before}:{mode}:{status}:{q}"
+    return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q))
 
 
 @app.get("/api/runs/{run_id}")
 async def api_run(run_id: str):
-    from mcp_server.databricks_client import client
     if not RUN_ID.fullmatch(run_id):
         raise HTTPException(404, "run not found")
+    record = dict(await asyncio.to_thread(_cached, f"run:{run_id}", lambda: _run_record(run_id)))
+    live = _live_for(run_id)
+    record["live"] = live.view() if live else None
+    return record
 
-    def load():
-        db, p = client(), {"r": run_id}
-        run = db.sql(f"SELECT mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
-                     f"WHERE run_id = :r", p, max_rows=1).rows
-        if not run:
-            raise HTTPException(404, "run not found")
-        events = db.sql(f"SELECT seq, CAST(ts AS STRING), kind, payload FROM {config.AGENT_OPS}.events WHERE run_id = :r "
-                        f"AND kind NOT IN ('mcp_call') ORDER BY seq", p, max_rows=2000).rows
-        status_rows = db.sql(f"SELECT seq, CAST(ts AS STRING), status FROM {config.AGENT_OPS}.runs WHERE run_id = :r "
-                             f"ORDER BY seq", p, max_rows=200).rows
-        decision = db.sql(f"SELECT decision, approver, CAST(ts AS STRING) FROM {config.GOVERNANCE}.approvals_current "
-                          f"WHERE run_id = :r", p, max_rows=1).rows  # trusted table (promoter-sp writes only)
-        summary = json.loads(run[0][3])
-        return {"run_id": run_id, "mode": run[0][0], "status": run[0][1], "ts": run[0][2],
-                "summary": summary, **_approval_view(db, run_id, summary),
-                "events": [{"seq": int(s), "ts": ts, "type": k, **json.loads(pl)} for s, ts, k, pl in events],
-                "statuses": [{"seq": int(s), "ts": ts, "status": st} for s, ts, st in status_rows],
-                "decision": ({"decision": decision[0][0], "approver": decision[0][1], "ts": decision[0][2]}
-                             if decision else None)}
-    return await asyncio.to_thread(_cached, f"run:{run_id}", load)
+
+def _run_record(run_id: str) -> dict:
+    """One run's full record from agent_ops (cached by the callers)."""
+    from agent.llm import Usage
+    from mcp_server.databricks_client import client
+    db, p = client(), {"r": run_id}
+    run = db.sql(f"SELECT mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
+                 f"WHERE run_id = :r", p, max_rows=1).rows
+    if not run:
+        raise HTTPException(404, "run not found")
+    events = db.sql(f"SELECT seq, CAST(ts AS STRING), kind, payload FROM {config.AGENT_OPS}.events WHERE run_id = :r "
+                    f"AND kind NOT IN ('mcp_call') ORDER BY seq", p, max_rows=2000).rows
+    status_rows = db.sql(f"SELECT seq, CAST(ts AS STRING), status FROM {config.AGENT_OPS}.runs WHERE run_id = :r "
+                         f"ORDER BY seq", p, max_rows=200).rows
+    decision = db.sql(f"SELECT decision, approver, CAST(ts AS STRING) FROM {config.GOVERNANCE}.approvals_current "
+                      f"WHERE run_id = :r", p, max_rows=1).rows  # trusted table (promoter-sp writes only)
+    summary = json.loads(run[0][3])
+    summary["usage"] = Usage.priced(summary.get("usage"))
+    return {"run_id": run_id, "mode": run[0][0], "status": run[0][1], "ts": run[0][2],
+            "summary": summary, **_approval_view(db, run_id, summary),
+            "events": [{"seq": int(s), "ts": ts, "type": k, **json.loads(pl)} for s, ts, k, pl in events],
+            "statuses": [{"seq": int(s), "ts": ts, "status": st} for s, ts, st in status_rows],
+            "decision": ({"decision": decision[0][0], "approver": decision[0][1], "ts": decision[0][2]}
+                         if decision else None)}
+
+
+# ------------------------------------------------------------------------------------------------- home
+WAITING = ("awaiting_approval", "escalated")      # waiting on a person's decision (drafts are not)
+DRAFTS = ("created", "awaiting_spec_confirmation", "discarded")
+BUILT = ("awaiting_approval", "promoting", "promoted", "promote_failed", "rolled_back", "rejected")
+
+
+def _last(events: list[dict], kind: str, **match) -> dict | None:
+    return next((e for e in reversed(events) if e.get("type") == kind
+                 and all(e.get(k) == v for k, v in match.items())), None)
+
+
+def _rows_written(checks: list[dict]) -> int | None:
+    c = next((c for c in checks if c.get("name") == "pipeline_update_succeeds"), None)
+    m = re.search(r"rows written: \{[^}]*?:\s*(\d+)", (c or {}).get("details", ""))
+    return int(m.group(1)) if m else None
+
+
+def _slim_build(rec: dict) -> dict:
+    ev, res = rec["events"], rec["summary"].get("result") or {}
+    art = (_last(ev, "artifacts") or {}).get("artifacts") or {}
+    fast_ = (_last(ev, "checks", tier="fast") or {}).get("checks") or []
+    slow_ = (_last(ev, "checks", tier="slow") or {}).get("checks") or []
+    return {"run_id": rec["run_id"], "status": rec["status"], "ts": rec["ts"],
+            "output_name": res.get("output_name") or art.get("output_name"),
+            "select_sql": art.get("select_sql"), "critic": (_last(ev, "critic") or {}).get("verdict"),
+            "checks": [{**c, "where": "SQL warehouse"} for c in fast_] + [{**c, "where": "Dev pipeline"} for c in slow_],
+            "rows_in_dev": _rows_written(slow_), "promotion": res.get("promotion"),
+            "column_comments": rec.get("column_comments") or art.get("column_comments") or {},
+            "expectations": len(rec.get("expectations") or art.get("expectations") or [])}
+
+
+def _slim_ops(rec: dict) -> dict:
+    res = rec["summary"].get("result") or {}
+    checks = [c for e in rec["events"] if e.get("type") == "checks" for c in e.get("checks", [])]
+    measured = next((c["details"] for c in reversed(checks) if c.get("name") == "ops_diagnosis_matches_evidence"), None)
+    last = (_last(rec["events"], "checks") or {}).get("checks") or []
+    where = {"ops": "Ops checks", "slow": "Dev pipeline"}
+    return {"run_id": rec["run_id"], "status": rec["status"], "ts": rec["ts"], "diagnosis": res.get("diagnosis"),
+            "measured": measured, "verified_in_dev": res.get("verified_in_dev"),
+            "checks": [{**c, "where": where.get(c.get("tier"), "Ops checks")} for c in last],
+            "checks_passed": sum(bool(c.get("passed")) for c in last), "checks_total": len(last)}
+
+
+def _slim_explore(rec: dict) -> dict:
+    res = rec["summary"].get("result") or {}
+    ans = res.get("answer") or {}
+    return {"run_id": rec["run_id"], "status": rec["status"], "ts": rec["ts"], "request": rec["summary"].get("request"),
+            "answer": ans.get("answer"), "numbers": ans.get("numbers") or [], "verified": res.get("verified")}
+
+
+def _home() -> dict:
+    """What the home page shows: the newest run, the run waiting on a person, and the newest result of each kind."""
+    from agent.orchestrator import history
+    runs = history(60)
+
+    def pick(mode: str, statuses: tuple) -> dict | None:
+        return next((r for r in runs if r["mode"] == mode and r["status"] in statuses), None)
+
+    def record(r: dict | None) -> dict | None:
+        return _cached(f"run:{r['run_id']}", lambda: _run_record(r["run_id"])) if r else None
+
+    waiting = next((r for r in runs if r["status"] in WAITING), None)
+    b = record(waiting if waiting and waiting["mode"] == "build" and waiting["status"] in BUILT else pick("build", BUILT))
+    o = record(waiting if waiting and waiting["mode"] == "ops" else pick("ops", ("awaiting_approval", "resolved", "rejected")))
+    x = record(pick("explore", ("answered", "answered_unverified")))
+    return {"latest": next((r for r in runs if r["status"] not in DRAFTS), None), "waiting": waiting,
+            "build": _slim_build(b) if b else None, "ops": _slim_ops(o) if o else None,
+            "explore": _slim_explore(x) if x else None}
+
+
+HOME_FRESH_S = 30  # the home summary may lag a live run by this much; the live part comes from the stream
+
+
+@app.get("/api/home")
+async def api_home():
+    view = dict(await asyncio.to_thread(_cached, "home", _home, HOME_FRESH_S))
+    _prune_streams()
+    view["live"] = next((v.view() for v in reversed(_streams.values()) if not v.done), None)
+    return view
 
 
 def _approval_view(db, run_id: str, summary: dict) -> dict:
@@ -478,18 +727,20 @@ DEV_STATUS_TTL_S = 10
 _dev_status: dict = {}
 
 
-def _dev_pipeline_status() -> dict:
+def _dev_pipeline_status(which: str = "dev") -> dict:
     """Pipelines REST API (does not wake the SQL warehouse), cached a few seconds against page polling."""
     now = time.monotonic()
-    if _dev_status.get("at", -1e9) + DEV_STATUS_TTL_S > now:
-        return _dev_status["value"]
+    hit = _dev_status.get(which)
+    if hit and hit[0] + DEV_STATUS_TTL_S > now:
+        return hit[1]
     from mcp_server.tools.pipelines import get_pipeline_status
     try:
-        s = get_pipeline_status.__wrapped__("dev")
-        value = {"state": s.state, "updates": [u.model_dump() for u in s.updates[:3]], "last_error": s.last_error}
+        s = get_pipeline_status.__wrapped__(which)
+        value = {"name": getattr(s, "name", None), "state": s.state, "updates": [u.model_dump() for u in s.updates[:3]],
+                 "last_error": s.last_error}
     except Exception as e:
         value = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-    _dev_status.update(at=now, value=value)
+    _dev_status[which] = (now, value)
     return value
 
 
@@ -500,7 +751,9 @@ async def api_ops_status():
         view: dict = {"faults": await asyncio.to_thread(_cached, "ops:faults", faults.active_faults)}
     except Exception as e:
         view = {"faults": [], "faults_error": f"could not read faults: {type(e).__name__}"}
-    return {**view, "fault_types": list(faults.FAULT_TYPES), "dev": await asyncio.to_thread(_dev_pipeline_status)}
+    dev, prod = await asyncio.gather(asyncio.to_thread(_dev_pipeline_status, "dev"),
+                                     asyncio.to_thread(_dev_pipeline_status, "prod"))
+    return {**view, "fault_types": list(faults.FAULT_TYPES), "dev": dev, "prod": prod}
 
 
 @app.get("/api/ops/run")
@@ -510,7 +763,7 @@ async def api_ops_run(ticket: str | None = None, request: str = "", critic: bool
 
     async def work(emit):
         await run_ops(request[:2000], emit=emit, use_critic=critic)
-    return _sse(work)
+    return _sse(work, "ops")
 
 
 @app.post("/api/ops/runs/{run_id}/approve")

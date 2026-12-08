@@ -1,31 +1,12 @@
 {% extends "base.html" %}
-{% block title %}Run {{ run_id }} &middot; Lakehouse Agent{% endblock %}
+{% block title %}Run {{ run_id }}, Lakehouse Agent{% endblock %}
 {% block content %}
-<h1>Run <code>{{ run_id }}</code></h1>
-<div id="runHead" class="panel"></div>
-<div id="decision" class="panel hidden">
-  <h2>Your decision</h2>
-  <p class="muted">Approving promotes exactly the file below to <code>gold</code> through the prod pipeline (a separate
-    identity). Your approval is bound to its fingerprint: if the artifacts change, the approval is refused.</p>
-  <div id="approvalView"></div>
-  <div class="row">
-    <input id="passcode" type="password" placeholder="Approval passcode">
-    <input id="approver" placeholder="Your name" value="analyst">
-    <button id="approveBtn">Approve and promote</button>
-    <button id="rejectBtn" class="secondary">Reject</button>
-  </div>
-  <div id="decisionOut"></div>
+<nav aria-label="Breadcrumb" class="label crumbs">
+  {% if run_id.startswith("ops_") %}<a href="/ops">Ops drills</a>{% else %}<a href="/history">History</a>{% endif %}
+  <span aria-hidden="true">/</span> <span class="measured cool">{{ run_id }}</span>
+</nav>
+<div id="runRoot" data-run-id="{{ run_id }}">
+  <section class="panel pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading the run</span></section>
 </div>
-<div id="rollbackPanel" class="panel hidden">
-  <h2>Roll back</h2>
-  <p class="muted">Removes this dataset's file from the prod pipeline (and drops the gold dataset if it was created).</p>
-  <div class="row">
-    <input id="rbPasscode" type="password" placeholder="Approval passcode">
-    <button id="rollbackBtn" class="secondary">Roll back</button>
-  </div>
-  <div id="rollbackOut"></div>
-</div>
-<div class="panel"><h2>Timeline</h2><div class="row"><button id="replayBtn" class="secondary">Replay</button></div>
-  <div id="timeline" class="timeline"></div></div>
 {% endblock %}
-{% block scripts %}<script>initRun("{{ run_id }}");</script>{% endblock %}
+{% block scripts %}<script>initRun(document.getElementById("runRoot").dataset.runId);</script>{% endblock %}

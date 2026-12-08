@@ -1,37 +1,53 @@
 {% extends "base.html" %}
 {% block content %}
-<section class="hero">
-  <h1>A governed, documented, tested table in minutes.</h1>
-  <p class="lede">Ask for a dataset in plain English. An AI data engineer finds the source tables, writes the SQL,
-    proves it by running it, adds it to a Lakeflow pipeline in a sandbox, documents it, and asks <em>you</em> to
-    approve promotion to prod. Every step is executed and checked by code, and an independent reviewer model reads
-    the result before you do.</p>
+<div class="page-head page-head-row">
+  <div class="stack-s">
+    <h1>What the agent is doing</h1>
+    <p class="lead">The current run and the six kinds of work it does. Open any card to go to that screen.</p>
+  </div>
+  <a class="btn" id="startBuild" href="/build">Start a build</a>
+</div>
+
+<section aria-labelledby="hub-h" class="stack-s">
+  <div class="panel-head">
+    <h2 id="hub-h">Right now</h2>
+    <button type="button" class="btn secondary hidden" id="pauseBtn" aria-pressed="false">Pause</button>
+  </div>
+  <div class="hub" id="hub" data-state="loading">
+    <div class="rail l" aria-hidden="true"><i class="s1" data-rail="1"></i><i class="s2" data-rail="2"></i><i class="s3" data-rail="3"></i><b></b></div>
+    <div class="rail r" aria-hidden="true"><i class="s1" data-rail="4"></i><i class="s2" data-rail="5"></i><i class="s3" data-rail="6"></i><b></b></div>
+    {% for n, title, href, open in [
+      (1, "SQL development", "/build", "Open Build"),
+      (2, "Pipeline scaffolding", "/history", "Open the run"),
+      (3, "Data quality investigation", "/ops", "Open the diagnosis"),
+      (4, "Pipeline failure analysis", "/ops", "Open Ops"),
+      (5, "Documentation and metadata", "/history", "Open the column docs"),
+      (6, "Data exploration", "/explore", "Open Explore")] %}
+    <div class="cellwrap c{{ n }}"><a class="job" id="job{{ n }}" href="{{ href }}">
+      <div class="job-head"><h3><span class="n measured">{{ n }}</span>{{ title }}</h3><span class="chip" data-chip>Loading</span></div>
+      <div class="job-body" data-body><span class="skel"></span><span class="skel"></span></div>
+      <span class="open">{{ open }}</span>
+    </a></div>
+    {% endfor %}
+    <div class="node idle" id="node">
+      <h2>Lakehouse Agent</h2>
+      <span class="measured cool" id="nodeRun"></span>
+      <span class="chip" id="nodeChip">Loading</span>
+      <span class="now" id="nodeNow"><span class="skel"></span></span>
+      <span class="measured muted" id="nodeDetail"></span>
+      <div class="track" role="progressbar" aria-label="Events received for this run" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" id="nodeTrack"><span></span></div>
+      <div id="nodeAction"></div>
+    </div>
+  </div>
+  <p>Every job here takes several steps, repeats, and ends in a result a check can confirm. Past runs and their replays are in <a href="/history">History</a>.</p>
 </section>
-<section class="cards">
-  <a class="card" href="/build"><h2>Build</h2><p>Analyst self-serve: describe the table you need. You confirm a typed
-    spec, watch the builder, the checker and the critic work, then approve or reject.</p></a>
-  <a class="card" href="/explore"><h2>Explore</h2><p>Ask a question about the data. The answer comes with the SQL
-    that reproduces every number.</p></a>
-  <a class="card" href="/ops"><h2>Ops</h2><p>On call: inject a fault into the dev pipeline and watch the agent find
-    the root cause and test a fix in the sandbox.</p></a>
-  <a class="card" href="/history"><h2>History</h2><p>Every run with its rounds, checks, cost and trace. Replay any run
-    without a passcode.</p></a>
-</section>
-<section class="how">
-  <h2>Who it's for</h2>
-  <p><strong>Analysts</strong> who need a new governed table without waiting days for the data team, and
-    <strong>on-call data engineers</strong> who need pipeline failures triaged fast.</p>
-  <h2>How it works</h2>
-  <ol>
-    <li><strong>Spec.</strong> Your request is turned into typed, checkable constraints (filters, grain, nulls kept,
-      date range). You confirm or edit them.</li>
-    <li><strong>Builder</strong> (Gemini) discovers tables through the project's own MCP server and writes the SQL.</li>
-    <li><strong>Checker</strong> (plain code, no LLM) runs it on the warehouse and verifies every constraint.
-      Failures go back to the builder verbatim, up to 3 rounds.</li>
-    <li><strong>Critic</strong> (DeepSeek, a different model family) reviews intent, definitions and docs.</li>
-    <li><strong>Dev pipeline</strong> validates and builds it in the sandbox, then <strong>you</strong> approve.
-      Only then does a separate identity promote it to <code>gold</code>.</li>
-  </ol>
-  <p class="muted">Live runs cost cloud credits, so they need a passcode. Recorded runs replay for free.</p>
+
+<section class="panels" aria-labelledby="ck-h">
+  <div class="pad-s panel-head">
+    <div><h2 id="ck-h">Checks as they land</h2><span class="measured cool" id="ckRun"></span></div>
+    <span class="label" id="ckCount"></span>
+  </div>
+  <div id="ckBody"><div class="pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading checks</span></div></div>
 </section>
 {% endblock %}
+{% block scripts %}<script>initHome();</script>{% endblock %}
