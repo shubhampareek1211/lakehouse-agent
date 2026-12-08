@@ -65,3 +65,19 @@ def duck() -> DuckRunner:
     con.executemany("INSERT INTO silver__trips VALUES (?, ?, ?, ?, ?, ?)", rows)
     con.execute("CREATE SCHEMA IF NOT EXISTS main")
     return DuckRunner(con)
+
+
+@pytest.fixture(autouse=True)
+def _table_facts_offline(monkeypatch):
+    """Tests load the real .env, so code that measures TABLE FACTS (agent/table_facts.py) would reach the real
+    warehouse. Make every measurement fail fast instead (the facts text then says the table could not be measured),
+    and start each test with an empty cache. Tests of the formatting patch _describe/_profile with fakes."""
+    from agent import table_facts
+
+    def offline(full_name):
+        raise RuntimeError("offline test: table facts are not measured")
+    monkeypatch.setattr(table_facts, "_describe", offline)
+    monkeypatch.setattr(table_facts, "_profile", offline)
+    table_facts._memo.clear()
+    yield
+    table_facts._memo.clear()

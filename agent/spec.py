@@ -109,7 +109,9 @@ def _unwrap_constraint(c):
 
 
 class RequestSpec(BaseModel):
-    goal: str = Field(description="One line: what the analyst wants")
+    # goal and verbatim_request default to "" so a reply without them doesn't cost a repair turn: in 166 of 166 spec
+    # extractions (Dec 5-7) the model omitted goal, every one needed a repair turn. builder._extract fills both.
+    goal: str = Field("", description="One line: what the analyst wants")
     output_name: str = Field(description="snake_case name for the new table/view")
     source_tables: list[str] = Field(default_factory=list, description="Proposed fully qualified sources")
     grain: list[str] = Field(description="Columns that identify one output row, e.g. ['pickup_date', 'airport']")

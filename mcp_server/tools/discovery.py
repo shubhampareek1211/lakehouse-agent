@@ -157,13 +157,15 @@ def sample_rows(full_name: str, n: int = 10) -> Sample:
 
 
 _NUMERIC = ("int", "bigint", "smallint", "tinyint", "double", "float", "decimal")
+ALL_VALUES_UP_TO = 10  # profile_table lists every value of a text column with at most this many
 
 
 @tool()
 def profile_table(full_name: str, columns: list[str] | None = None) -> TableProfile:
     """Deterministic profile: row count; per column nulls, approx distinct, min/max, median (numeric) and top
-    values (low-cardinality strings). Compares with the previous cached profile of the same table (vs_previous),
-    then caches this one. Use it to spot null spikes, new/missing columns and volume changes."""
+    values (text columns: every value when there are at most 10, else the top 5; none above 50 distinct).
+    Compares with the previous cached profile of the same table (vs_previous), then caches this one. Use it to spot
+    null spikes, new/missing columns and volume changes."""
     desc = describe_table.__wrapped__(full_name)
     cols = [c for c in desc.columns if not columns or c.name in columns][:30]
     q = quoted(full_name)
@@ -183,8 +185,11 @@ def profile_table(full_name: str, columns: list[str] | None = None) -> TableProf
                              approx_distinct=int(distinct) if distinct is not None else None, min=mn, max=mx,
                              median=float(med) if med is not None else None)
         if c.type.lower() == "string" and prof.approx_distinct and prof.approx_distinct <= 50 and len(profiles) < 30:
-            top = client().sql(f"SELECT `{c.name}`, count(*) AS n FROM {q} GROUP BY 1 ORDER BY 2 DESC LIMIT 5",
-                               max_rows=5)
+            # every value when there are only a few (an agent then needn't SELECT DISTINCT: e.g. 'N/A' was 6th of 7
+            # pickup boroughs and missing from a top 5); the top 5 otherwise
+            k = ALL_VALUES_UP_TO + 2 if prof.approx_distinct <= ALL_VALUES_UP_TO else 5  # +2: the count is approximate
+            top = client().sql(f"SELECT `{c.name}`, count(*) AS n FROM {q} GROUP BY 1 ORDER BY 2 DESC LIMIT {k}",
+                               max_rows=k)
             prof.top_values = top.rows
         profiles.append(prof)
     result = TableProfile(full_name=desc.full_name, row_count=total, columns=profiles)

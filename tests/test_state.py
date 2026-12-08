@@ -287,3 +287,27 @@ def test_slow_builder_is_cut_off_at_the_deadline(db, offline_loop, monkeypatch):
     started.started -= config.RUN_DEADLINE_S - 6   # 6 s left
     out = asyncio.run(orchestrator.run_build(ctx.run_id, use_critic=False, run_slow_tier=False, ctx=started))
     assert out.status == "escalated" and "during builder" in out.result["escalation"]
+
+
+def test_table_facts_are_measured_once_and_every_round_gets_them(db, offline_loop, monkeypatch):
+    """Round 1 fails a fast check, round 2 passes: one measurement, the same TABLE FACTS in both builder rounds."""
+    measured, seen = [], []
+
+    async def for_run(ctx, tables):
+        measured.append(list(tables))
+        return "TABLE FACTS (build)"
+
+    async def build(ctx, feedback, previous):
+        seen.append(ctx.facts)
+        return ART
+    results = iter([[CheckResult(name="materializes", passed=False, details="boom")],
+                    [CheckResult(name="materializes", passed=True)]])
+    monkeypatch.setattr(orchestrator.table_facts, "for_run", for_run)
+    monkeypatch.setattr(orchestrator.builder, "build", build)
+    monkeypatch.setattr(orchestrator.fast, "run_fast", lambda *a, **k: next(results))
+    ctx = make_run("spec_confirmed")
+    out = asyncio.run(orchestrator.run_build(ctx.run_id, use_critic=False, run_slow_tier=False,
+                                             ctx=orchestrator.start_build(ctx.run_id)))
+    assert out.status == "awaiting_approval" and out.round == 2
+    assert seen == ["TABLE FACTS (build)", "TABLE FACTS (build)"]
+    assert measured == [[SPEC.source_tables[0], f"{config.CATALOG}.raw.taxi_zones"]]

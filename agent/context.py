@@ -90,6 +90,7 @@ class RunContext:
     trace_id: str | None = None
     result: dict[str, Any] = field(default_factory=dict)   # final answer / diagnosis / pipeline file, by mode
     emit: Emit = None
+    facts: str = ""  # TABLE FACTS for the builder (agent/table_facts.py): measured once per build, never persisted
     _seq: int = 0
     _events: list[dict] = field(default_factory=list)
     _rows: dict[str, list[dict]] = field(default_factory=lambda: {"runs": [], "artifacts": [], "checks": []})

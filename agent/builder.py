@@ -4,10 +4,15 @@
   build(ctx, feedback)       one builder round -> BuildArtifacts (row-level src CTE + final SELECT + docs)
   explore(ctx)               a question -> Answer with the SQL that proves each number
 
+Each agent's prompt carries TABLE FACTS (agent/table_facts.py): columns, row counts and a profile of every column of
+the tables it works on, measured by code, so it doesn't spend tool calls (each one a full model turn) rediscovering
+them. The instructions also ask for independent tool calls in one turn (PARALLEL_CALLS).
+
 The builder only has read tools plus run_sql_sandbox for experiments: the orchestrator, not the model, runs the
 checker, writes the pipeline file and asks for approval.
 """
 import asyncio
+import re
 
 from google.adk.agents import LlmAgent
 from pydantic import BaseModel, Field
@@ -15,7 +20,9 @@ from pydantic import BaseModel, Field
 import config
 from agent.artifacts import BuildArtifacts, CheckResult
 from agent.context import RunContext
+from agent import table_facts
 from agent.llm import gemini, span
+from agent.prompt_rules import PARALLEL_CALLS
 from agent.runner import READ_ONLY, run_agent, toolset
 from agent.spec import RequestSpec, validate_spec
 
@@ -30,8 +37,13 @@ DATA_FACTS = (f"Catalog {C}. Prefer {C}.silver.trips (cleaned NYC yellow-taxi tr
 
 SPEC_INSTRUCTION = f"""You turn an analyst's request into a RequestSpec: typed, checkable constraints.
 {DATA_FACTS}
-First use search_tables and describe_table so every column you name really exists, and profile_table (with
-columns=[...]) on the source columns your constraints and definitions use. Then return ONLY the JSON object.
+TABLE FACTS in the prompt hold, for the tables named above, every column with its type and comment, the row count
+and a profile of every column (nulls, distinct count, min/max, median, top values), measured by code for this
+request. Use them: don't call search_tables, describe_table or profile_table for those tables. Use the tools only for
+another table (search_tables to find it, then describe_table / profile_table with columns=[...]) or if TABLE FACTS are
+missing. Every column you name must exist. Then return ONLY the JSON object.
+{PARALLEL_CALLS}
+- goal: one sentence saying what the analyst wants.
 - output_name: short snake_case name. source_tables: the fully qualified tables the data comes from (required,
   e.g. ["databrickslearning.silver.trips"]). grain: the OUTPUT columns that identify one row. required_columns:
   every output column the request asks for (snake_case).
@@ -63,11 +75,15 @@ columns=[...]) on the source columns your constraints and definitions use. Then 
 
 BUILDER_INSTRUCTION = f"""You are a senior data engineer building one new dataset on a Databricks lakehouse.
 {DATA_FACTS}
-Work in this order: discover (search_tables, describe_table, then profile_table with columns=[...] on EVERY column
-your output uses, especially the numeric ones you sum, average or divide by) -> write the SQL -> test it with
-run_sql_readonly (add a LIMIT) or explain_sql -> answer. Use at most about 12 tool calls; don't read unrelated
-tables or pipeline files.
-Plausibility: if a profile shows impossible values (a 300,000-mile trip, a negative duration) that would dominate a
+Work in this order: read TABLE FACTS in the prompt (for the spec's source tables and the tables named above: every
+column's type and comment, the row count and a profile of every column, measured by code for this build; they
+replace search_tables, describe_table and
+profile_table for those tables, so use those tools only for a table or column the facts don't cover) -> write the
+SQL -> test the final query ONCE with run_sql_readonly and a small LIMIT (that proves it compiles and shows sample
+rows; use explain_sql only for a query too heavy to run, never both for the same query) -> answer. Most builds need
+1 to 4 tool calls; don't read unrelated tables or pipeline files.
+{PARALLEL_CALLS}
+Plausibility: if a profile (in TABLE FACTS, or one you ran) shows impossible values (a 300,000-mile trip, a negative duration) that would dominate a
 sum, ratio or average, and the spec doesn't already exclude them, exclude them in source_cte with an explicit bound
 and say so in table_comment and notes. Exception: the analyst's explicit words win. If the request says no (other)
 outlier filter, or states its own data-error rule, apply exactly that and nothing more. The checker reports such tails (source_value_tails) and the output's
@@ -99,8 +115,12 @@ attempt, change only what failed, verify with at most 2 tool calls, and answer.
 
 EXPLORE_INSTRUCTION = f"""You answer a question about the lakehouse data with SQL evidence.
 {DATA_FACTS}
-Discover first (search_tables, describe_table), then run the queries you need with run_sql_readonly.
+TABLE FACTS in the prompt cover the tables named above (every column's type and comment, the row count and a profile
+of every column): use them instead of search_tables / describe_table / profile_table for those tables. For any other
+table (e.g. a bronze table, when silver has dropped the rows you need) use search_tables and describe_table. Then run
+the queries you need with run_sql_readonly.
 Use at most 6 tool calls in total: plan one or two queries that compute everything at once.
+{PARALLEL_CALLS}
 Return ONLY a JSON object: {{"answer": "<2-4 sentences with the key numbers>", "evidence_sql": "<ONE SELECT whose
 result contains every number in the answer>", "numbers": [<the key numbers, as numbers>], "caveats": "<data limits,
 e.g. stray dates or nulls>"}}. If the data cannot answer the question, say so in answer and leave numbers empty.
@@ -137,12 +157,14 @@ async def _run(name: str, instruction: str, prompt: str, ctx: RunContext, tools:
 async def extract_spec(ctx: RunContext) -> tuple[RequestSpec, list[str]]:
     """Returns the spec and a list of problems (empty if it is fully checkable)."""
     await ctx.event("stage", {"stage": "spec", "text": "Extracting a typed spec from the request"})
-    spec = await _extract(ctx, f"Analyst request:\n{ctx.request}")
+    facts = await table_facts.for_run(ctx, table_facts.FACTS_TABLES)
+    head = f"{facts}\n\n" if facts else ""  # measured once; the repair pass below reuses it
+    spec = await _extract(ctx, f"{head}Analyst request:\n{ctx.request}")
     problems = await asyncio.to_thread(_spec_problems, spec)
     if any(not p.startswith("(") for p in problems):  # one repair turn (vacuous constraints, outliers, ...)
         await ctx.event("stage", {"stage": "spec", "text": f"Revising the spec: {len(problems)} problem(s) found"})
         await ctx.event("spec_problems", {"problems": problems})
-        spec = await _extract(ctx, f"Analyst request:\n{ctx.request}\n\nYOUR DRAFT SPEC:\n"
+        spec = await _extract(ctx, f"{head}Analyst request:\n{ctx.request}\n\nYOUR DRAFT SPEC:\n"
                                    f"{spec.model_dump_json(indent=1)}\n\nPROBLEMS FOUND BY CODE (fix each one in the "
                                    f"spec; if one should stay as is, say why in unverifiable):\n- "
                                    + "\n- ".join(problems))
@@ -154,7 +176,14 @@ async def _extract(ctx: RunContext, prompt: str) -> RequestSpec:
     spec: RequestSpec = await _run("SpecExtractor", SPEC_INSTRUCTION, prompt, ctx,
                                    ["search_tables", "describe_table", "profile_table"], RequestSpec,
                                    config.SPEC_MODEL, 15)
-    return spec.model_copy(update={"verbatim_request": ctx.request})  # never trust the model to copy it
+    # never trust the model to copy the request; a missing goal gets the request's first sentence
+    return spec.model_copy(update={"verbatim_request": ctx.request,
+                                   "goal": spec.goal.strip() or _goal_from(ctx.request)})
+
+
+def _goal_from(request: str, limit: int = 160) -> str:
+    first = re.split(r"(?<=[.!?])\s", " ".join(request.split()), maxsplit=1)[0]
+    return first if len(first) <= limit else first[: limit - 1] + "…"
 
 
 def _spec_problems(spec: RequestSpec) -> list[str]:
@@ -196,6 +225,8 @@ def _feedback_text(feedback: list[CheckResult] | list[dict] | None) -> str:
 async def build(ctx: RunContext, feedback: list | None, previous: BuildArtifacts | None) -> BuildArtifacts:
     prompt = (f"ANALYST REQUEST (verbatim):\n{ctx.request}\n\nCONFIRMED SPEC (JSON):\n"
               f"{ctx.spec.model_dump_json(indent=1)}\n")
+    if ctx.facts:  # set once per build by the orchestrator; the same text every round (a stable prompt prefix)
+        prompt += f"\n{ctx.facts}\n"
     if previous is not None:
         prompt += (f"\nYOUR PREVIOUS ATTEMPT (round {ctx.round - 1}):\n{previous.model_dump_json(indent=1)}\n"
                    f"\nWHAT MUST BE FIXED:\n{_feedback_text(feedback)}\n")
@@ -206,5 +237,8 @@ async def build(ctx: RunContext, feedback: list | None, previous: BuildArtifacts
 
 async def explore(ctx: RunContext) -> Answer:
     await ctx.event("stage", {"stage": "explorer", "text": "Exploring the data"})
-    return await _run("Explorer", EXPLORE_INSTRUCTION, f"Question:\n{ctx.request}", ctx, READ_ONLY, Answer,
-                      config.BUILDER_MODEL, 12)
+    facts = await table_facts.for_run(ctx, table_facts.FACTS_TABLES)
+    prompt = (f"{facts}\n\n" if facts else "") + f"Question:\n{ctx.request}"
+    # 16: passing M4 runs used 7-11 calls; a question that must fall back to bronze (silver drops the rows asked
+    # about) ran out at 12 in 2 of 3 epochs.
+    return await _run("Explorer", EXPLORE_INSTRUCTION, prompt, ctx, READ_ONLY, Answer, config.BUILDER_MODEL, 16)

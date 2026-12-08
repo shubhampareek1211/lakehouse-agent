@@ -1,6 +1,7 @@
 """The generator/critic loop, readable in one file (brief §2).
 
-BUILD:   spec (confirmed by the human) -> [builder -> fast checker -> critic] x <= 3 rounds -> slow checker
+BUILD:   spec (confirmed by the human) -> table facts (code, once) -> [builder -> fast checker -> critic] x <= 3
+         rounds -> slow checker
          -> awaiting_approval -> (human) -> promote
 EXPLORE: explorer -> re-run its evidence SQL through the guard -> answer with the numbers verified
 OPS:     [investigator -> ops prechecks (category vs code's bronze measurements, patch guard) -> critic -> patch
@@ -14,7 +15,7 @@ import asyncio
 import json
 
 import config
-from agent import builder, critic, ops
+from agent import builder, critic, ops, table_facts
 from agent.artifacts import CheckResult
 from agent.checker import fast, ops_checks, slow
 from agent.context import TRANSITIONS, Emit, RunContext, StateError, artifact_hash, transition
@@ -108,6 +109,14 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
     art = None
     with span("run_build", "CHAIN", {"run_id": ctx.run_id, "request": ctx.request}) as root:
         ctx.trace_id = ctx.trace_id or getattr(root, "trace_id", None)
+        # 0. Table facts (code, no LLM): the spec's tables described and profiled ONCE, for every builder round, so
+        #    the builder doesn't spend tool calls rediscovering them (agent/table_facts.py)
+        if not ctx.facts:
+            facts, why = await _phase(ctx, "table facts",
+                                      table_facts.for_run(ctx, table_facts.build_tables(spec)), llm=False)
+            if why:
+                return await _escalate(ctx, why)
+            ctx.facts = facts or ""
         for round_no in range(1, config.MAX_ROUNDS + 1):
             ctx.round = round_no
             # 1. Builder (Gemini, tools via our MCP server)

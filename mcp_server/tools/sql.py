@@ -57,9 +57,14 @@ def run_sql_sandbox(sql: str) -> SqlResult:
                      truncated=r.truncated, seconds=r.seconds, error=r.error)
 
 
+PLAN_CHARS = 600  # explain_sql returns at most this much of the plan
+
+
 @tool()
 def explain_sql(sql: str) -> ExplainResult:
-    """Dry run: check that a read-only query compiles (EXPLAIN), without running it."""
+    """Check that a read-only query compiles (EXPLAIN) without running it. Prefer run_sql_readonly with a small
+    LIMIT, which also proves it compiles and shows rows; use this only for a query too heavy to run. ok=true means
+    it compiles; `plan` is trimmed (the start of the physical plan)."""
     g = check_sql(sql, "readonly")
     if not g.allowed:
         _blocked(sql, g.reason, "explain_sql")
@@ -71,4 +76,6 @@ def explain_sql(sql: str) -> ExplainResult:
     if any(m in plan for m in ("Error occurred during query planning", "AnalysisException", "SQLSTATE:")):
         # Databricks EXPLAIN returns planning errors inside the plan text, not as a failed statement
         return ExplainResult(ok=False, error=plan[:2000])
-    return ExplainResult(ok=True, plan=plan[:3000])
+    # Trimmed: the agents only need "compiles or not"; a 3,000-char physical plan cost ~750 tokens in every later
+    # turn of the conversation (M4 builds averaged 2,700 chars per explain_sql result).
+    return ExplainResult(ok=True, plan=plan if len(plan) <= PLAN_CHARS else plan[:PLAN_CHARS] + "\n… (plan trimmed)")

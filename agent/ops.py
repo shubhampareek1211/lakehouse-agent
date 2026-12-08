@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import config
 from agent.faults import FAULT_TYPES
+from agent.prompt_rules import PARALLEL_CALLS
 
 C = config.CATALOG
 CATEGORIES = FAULT_TYPES + ("none", "other")
@@ -44,10 +45,13 @@ Categories (pick exactly one; "none" if the data is healthy, "other" if it is no
   duplicate_file  the same trips landed twice under different file names
   null_spike      a key column is NULL far more often than before, concentrated in one file
   bad_join_key    key values with no match in the lookup table (e.g. pickup zone ids not in taxi_zones)
-Method (about 10-15 tool calls): get_pipeline_status and read_event_log for errors and expectation failures;
-profile_table on {C}.sandbox.yellow_trips (vs_previous shows what changed since the last profile); then confirm with
+Method (about 10-15 tool calls): in your FIRST turn call get_pipeline_status, read_event_log (no update_id: the
+latest update) and profile_table on {C}.sandbox.yellow_trips together, since none needs another's result (errors,
+expectation failures, and vs_previous showing what changed since the last profile); then confirm with
 run_sql_readonly, grouping by source_file (rows, null rates, zone ids without a match, trips present in more than one
-file, non-null _rescued_data). Call search_past_findings ONCE, with one broad keyword (e.g. the column name).
+file, non-null _rescued_data), sending independent queries in the same turn. Call search_past_findings ONCE, with one
+broad keyword (e.g. the column name).
+{PARALLEL_CALLS}
 Stop investigating as soon as the evidence names one category: every extra call resends the whole conversation.
 Never query {C}.agent_ops or {C}.governance: they are the agent's own bookkeeping, not evidence (code checks this).
 Return ONLY a JSON object with these fields:
