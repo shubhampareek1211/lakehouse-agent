@@ -118,7 +118,8 @@ EXPLORE_INSTRUCTION = f"""You answer a question about the lakehouse data with SQ
 TABLE FACTS in the prompt cover the tables named above (every column's type and comment, the row count and a profile
 of every column): use them instead of search_tables / describe_table / profile_table for those tables. For any other
 table (e.g. a bronze table, when silver has dropped the rows you need) use search_tables and describe_table. Then run
-the queries you need with run_sql_readonly.
+the queries you need: one with run_sql_readonly, or several independent ones (e.g. a silver and a bronze count, or
+the same measure under different filters) in ONE run_sql_batch call, which runs them in parallel.
 Use at most 6 tool calls in total: plan one or two queries that compute everything at once.
 {PARALLEL_CALLS}
 Return ONLY a JSON object: {{"answer": "<2-4 sentences with the key numbers>", "evidence_sql": "<ONE SELECT whose
@@ -222,6 +223,11 @@ def _feedback_text(feedback: list[CheckResult] | list[dict] | None) -> str:
     return "\n".join(lines)
 
 
+# The builder tests one final query (1.8 tool calls per build in the 12/7 eval), so it gets no run_sql_batch: one
+# tool fewer to choose from, and its measured behaviour stays as it was. The explorer and the ops investigator get it.
+BUILDER_TOOLS = [t for t in READ_ONLY if t != "run_sql_batch"] + ["run_sql_sandbox"]
+
+
 async def build(ctx: RunContext, feedback: list | None, previous: BuildArtifacts | None) -> BuildArtifacts:
     prompt = (f"ANALYST REQUEST (verbatim):\n{ctx.request}\n\nCONFIRMED SPEC (JSON):\n"
               f"{ctx.spec.model_dump_json(indent=1)}\n")
@@ -231,7 +237,7 @@ async def build(ctx: RunContext, feedback: list | None, previous: BuildArtifacts
         prompt += (f"\nYOUR PREVIOUS ATTEMPT (round {ctx.round - 1}):\n{previous.model_dump_json(indent=1)}\n"
                    f"\nWHAT MUST BE FIXED:\n{_feedback_text(feedback)}\n")
     await ctx.event("stage", {"stage": "builder", "text": f"Builder round {ctx.round}"})
-    return await _run("Builder", BUILDER_INSTRUCTION, prompt, ctx, READ_ONLY + ["run_sql_sandbox"], BuildArtifacts,
+    return await _run("Builder", BUILDER_INSTRUCTION, prompt, ctx, BUILDER_TOOLS, BuildArtifacts,
                       config.BUILDER_MODEL, max_llm_calls=25)
 
 

@@ -25,7 +25,7 @@ C = config.CATALOG
 CATEGORIES = FAULT_TYPES + ("none", "other")
 Category = Literal["schema_drift", "type_change", "duplicate_file", "null_spike", "bad_join_key", "none", "other"]
 OPS_TOOLS = ["get_pipeline_status", "read_event_log", "get_expectation_results", "profile_table", "describe_table",
-             "sample_rows", "run_sql_readonly", "search_past_findings", "read_pipeline_file"]
+             "sample_rows", "run_sql_readonly", "run_sql_batch", "search_past_findings", "read_pipeline_file"]
 DEFAULT_REQUEST = ("Something looks wrong in the dev pipeline since the last load. Investigate, name the root cause "
                    "with evidence, and propose a fix.")
 RESOLUTION = "resolved in dev; prod unaffected: the fault was injected into dev data"
@@ -45,12 +45,13 @@ Categories (pick exactly one; "none" if the data is healthy, "other" if it is no
   duplicate_file  the same trips landed twice under different file names
   null_spike      a key column is NULL far more often than before, concentrated in one file
   bad_join_key    key values with no match in the lookup table (e.g. pickup zone ids not in taxi_zones)
-Method (about 10-15 tool calls): in your FIRST turn call get_pipeline_status, read_event_log (no update_id: the
+Method (about 6-10 tool calls): in your FIRST turn call get_pipeline_status, read_event_log (no update_id: the
 latest update) and profile_table on {C}.sandbox.yellow_trips together, since none needs another's result (errors,
-expectation failures, and vs_previous showing what changed since the last profile); then confirm with
-run_sql_readonly, grouping by source_file (rows, null rates, zone ids without a match, trips present in more than one
-file, non-null _rescued_data), sending independent queries in the same turn. Call search_past_findings ONCE, with one
-broad keyword (e.g. the column name).
+expectation failures, and vs_previous showing what changed since the last profile); then confirm with SQL grouped by
+source_file (rows, null rates, zone ids without a match, trips present in more than one file, non-null
+_rescued_data): put the independent probes in ONE run_sql_batch call (up to 5 queries, run in parallel) rather than
+one run_sql_readonly call each, and use run_sql_readonly for a single follow-up query. Call search_past_findings
+ONCE, with one broad keyword (e.g. the column name).
 {PARALLEL_CALLS}
 Stop investigating as soon as the evidence names one category: every extra call resends the whole conversation.
 Never query {C}.agent_ops or {C}.governance: they are the agent's own bookkeeping, not evidence (code checks this).

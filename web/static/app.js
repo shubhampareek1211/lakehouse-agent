@@ -110,7 +110,8 @@ const STAGE_WHO = { spec: "Spec reader", facts: "Code", builder: "Builder", chec
   investigator: "Investigator", explorer: "Explorer", promote: "Promoter" };
 const AGENT_WHO = { SpecExtractor: "Spec reader", Builder: "Builder", OpsInvestigator: "Investigator", Explorer: "Explorer" };
 const TOOL_TEXT = { search_tables: "Searched the catalog", describe_table: "Read the table's columns", profile_table: "Profiled columns",
-  sample_rows: "Sampled rows", run_sql_readonly: "Ran a read-only query", run_sql_sandbox: "Ran SQL in the sandbox",
+  sample_rows: "Sampled rows", run_sql_readonly: "Ran a read-only query", run_sql_batch: "Ran read-only queries together",
+  run_sql_sandbox: "Ran SQL in the sandbox",
   explain_sql: "Checked that the SQL compiles", get_lineage: "Read lineage", get_pipeline_status: "Read the pipeline status",
   read_event_log: "Read the pipeline event log", get_expectation_results: "Read expectation results",
   search_past_findings: "Searched past incidents", read_pipeline_file: "Read a pipeline file", list_pipelines: "Listed pipelines" };

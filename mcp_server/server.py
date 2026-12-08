@@ -15,9 +15,9 @@ INSTRUCTIONS = (
     "Pipeline writes and runs affect only the DEV pipeline (publishes to sandbox).")
 
 READ_TOOLS = [discovery.search_tables, discovery.describe_table, discovery.sample_rows, discovery.profile_table,
-              discovery.get_lineage, sql.run_sql_readonly, sql.explain_sql, pipelines.list_pipelines,
-              pipelines.get_pipeline_status, pipelines.read_event_log, pipelines.get_expectation_results,
-              pipelines.read_pipeline_file, memory.search_past_findings]
+              discovery.get_lineage, sql.run_sql_readonly, sql.run_sql_batch, sql.explain_sql,
+              pipelines.list_pipelines, pipelines.get_pipeline_status, pipelines.read_event_log,
+              pipelines.get_expectation_results, pipelines.read_pipeline_file, memory.search_past_findings]
 WRITE_TOOLS = [sql.run_sql_sandbox, pipelines.write_pipeline_file, pipelines.remove_pipeline_file,
                pipelines.validate_pipeline, pipelines.run_pipeline_update, docs.set_comment, docs.set_tags,
                memory.record_finding]

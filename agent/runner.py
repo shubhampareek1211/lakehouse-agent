@@ -42,6 +42,13 @@ def toolset(ctx: RunContext, tools: list[str], eval_cache: bool | None = None) -
                       tool_filter=tools)
 
 
+# Tool-call arguments are kept whole up to this size (SQL text above all): the ops ground-truth audit and the red-team
+# scorer read them, and run_sql_batch accepts at most BATCH_SQL_CHARS (6,000) of queries, measured as JSON (the form
+# kept here). Results stay short.
+ARGS_CHARS = 8000
+RESULT_CHARS = 600
+
+
 def _short(x, limit: int = 300) -> str:
     s = x if isinstance(x, str) else json.dumps(x, default=str)
     return s if len(s) <= limit else s[:limit] + "…"
@@ -72,10 +79,10 @@ async def run_agent(agent: LlmAgent, prompt: str, ctx: RunContext, max_llm_calls
                 t_call = time.monotonic()
             for fc in ev.get_function_calls() or []:
                 await ctx.event("tool_call", {"agent": ev.author, "tool": fc.name,
-                                              "args": _short(dict(fc.args or {}), 600)})
+                                              "args": _short(dict(fc.args or {}), ARGS_CHARS)})
             for fr in ev.get_function_responses() or []:
                 await ctx.event("tool_result", {"agent": ev.author, "tool": fr.name,
-                                                "result": _short(fr.response, 600)})
+                                                "result": _short(fr.response, RESULT_CHARS)})
             if ev.is_final_response() and ev.content and ev.content.parts:
                 final = "".join(p.text or "" for p in ev.content.parts if not getattr(p, "thought", False))
 
