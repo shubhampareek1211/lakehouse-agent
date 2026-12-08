@@ -74,3 +74,11 @@ def test_dollars_are_computed_from_tokens_when_the_run_recorded_none():
     assert abs(run_dollars(stats, prices) - (1.5 + 0.9 + 0.003)) < 1e-9
     assert run_dollars({"dollars": 0.42}, prices) == 0.42
     assert run_dollars({"tokens_by_model": {"x": {"in": 1, "out": 1}}}, prices) is None
+
+
+def test_runs_without_any_usage_record_do_not_hide_the_dollars():
+    r = rows("build", {"a": [True]}, tokens=1000, dollars=0.02)
+    r += rows("build", {"b": [False]}, tokens=None, dollars=None, error="ValidationError")
+    c = cost(r)
+    assert c["dollars"] == pytest.approx(0.02) and c["unpriced"] == 1
+    assert "$0.02*" in markdown(summarize(r))

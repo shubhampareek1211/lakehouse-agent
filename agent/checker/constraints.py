@@ -196,7 +196,8 @@ def _time_range(runner: Runner, c: TimeRange, art: BuildArtifacts, scratch: str,
     covered = True
     if within and in_out and col in [g.lower() for g in grain]:
         # a time grain column must also COVER the range: every day (or every month, for month buckets) present
-        n_days, monthly = int(n_days), int(not_first) == 0 and n_days > 1
+        n_days = int(n_days)  # the warehouse returns strings; convert before comparing (not in the same tuple)
+        monthly = int(not_first) == 0 and n_days > 1
         if monthly:
             first = c.start.replace(day=1)
             want = _months(c.start, c.end)

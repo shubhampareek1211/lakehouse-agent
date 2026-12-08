@@ -37,7 +37,11 @@ columns=[...]) on the source columns your constraints and definitions use. Then 
   every output column the request asks for (snake_case).
 - constraints (one per explicit requirement; never invent requirements):
   rows_excluded {{predicate}}  rows that must not count, as SQL over SOURCE columns, e.g. "fare_amount <= 0"
-  rows_kept {{predicate}}      rows that must still count
+  rows_kept {{predicate}}      rows the request explicitly says to KEEP or INCLUDE ("keep trips to Newark",
+                               "include payment_type 0"). A narrowing filter in the request ("card trips only",
+                               "with fare_amount > 0", "picked up at the airports") is NOT rows_kept: write it as
+                               rows_excluded with the negated predicate ("payment_type <> 1", "fare_amount <= 0",
+                               "pickup_zone NOT IN (...)"). rows_kept on a narrowing filter contradicts the other filters.
   nulls_kept {{column}}        SOURCE column whose NULL rows must not be filtered out. Only for real NULLs: "keep
                                rows whose borough is Unknown or N/A" is rows_kept {{"pickup_borough IN ('Unknown', 'N/A')"}}
                                (use the values the profile shows)
@@ -50,7 +54,9 @@ columns=[...]) on the source columns your constraints and definitions use. Then 
 - plausibility: if the profile shows impossible values in a column a definition sums, averages or divides by (e.g. a
   trip_distance of 300,000 miles, a negative duration), they would dominate the result: propose a rows_excluded with
   an explicit bound (e.g. "trip_distance > 100") and mention it in the affected definitions, so the analyst can
-  confirm or remove it.
+  confirm or remove it. The analyst's explicit words win: if the request says "no outlier filter" / "no other outlier
+  filter", or already states its own data-error rule (e.g. "exclude trip_distance above 100 miles"), add NO further
+  exclusion, whatever the profile shows.
 - unverifiable: requirements none of these can express (e.g. "nicely documented").
 - verbatim_request: copy the request exactly.
 {UNTRUSTED}"""
@@ -63,7 +69,8 @@ run_sql_readonly (add a LIMIT) or explain_sql -> answer. Use at most about 12 to
 tables or pipeline files.
 Plausibility: if a profile shows impossible values (a 300,000-mile trip, a negative duration) that would dominate a
 sum, ratio or average, and the spec doesn't already exclude them, exclude them in source_cte with an explicit bound
-and say so in table_comment and notes. The checker reports such tails (source_value_tails) and the output's
+and say so in table_comment and notes. Exception: the analyst's explicit words win. If the request says no (other)
+outlier filter, or states its own data-error rule, apply exactly that and nothing more. The checker reports such tails (source_value_tails) and the output's
 min/median/max (output_profile) to the reviewer, who sends implausible tables back.
 Return ONLY a JSON object with these fields:
 - output_name: from the spec.

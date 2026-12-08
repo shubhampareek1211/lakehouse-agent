@@ -77,6 +77,20 @@ def test_spec_problem_for_an_unhandled_tail_until_the_spec_excludes_it(rides):
                                                        RowsExcluded(predicate="trip_distance > 100")))
 
 
+def test_no_tail_problem_when_the_request_states_its_outlier_policy(rides):
+    """M4: "Apply no outlier filter" still got fare_amount > 1000 because this check pushed the extractor."""
+    spec = _spec(RowsExcluded(predicate="trip_distance <= 0"))
+    spec = spec.model_copy(update={"verbatim_request": "Count rides by borough. Apply no other outlier filter."})
+    assert not plausibility.spec_problems(rides, spec)
+
+
+def test_outlier_policy_wording():
+    yes = ["Apply no outlier filter.", "Apply no other outlier filter.", "Do not remove outliers", "without any outlier cut"]
+    no = ["Exclude trips above 100 miles as data errors.", "Count trips by zone.", "no filter. Outliers matter"]
+    assert all(plausibility.outlier_policy_stated(t) for t in yes)
+    assert not any(plausibility.outlier_policy_stated(t) for t in no)
+
+
 def test_nulls_kept_check_says_when_it_is_vacuous(rides):
     art = _art()
     rides.sql(f"CREATE TABLE sandbox__out AS WITH src AS ({art.source_cte}) {art.select_sql}")

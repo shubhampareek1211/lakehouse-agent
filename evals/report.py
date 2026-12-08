@@ -104,10 +104,16 @@ def run_dollars(stats: dict, prices: dict) -> float | None:
 
 def cost(rows: list[Row]) -> dict:
     prices = _prices()
-    dollars = [run_dollars(r.stats, prices) for r in rows]
+    # A run that failed before any usage was recorded (no tokens at all) has nothing to price: leave it out and
+    # count it, instead of letting it turn the whole row into n/a. A run WITH tokens but no price still does.
+    recorded = [r for r in rows if r.stats.get("dollars") is not None or r.stats.get("tokens") is not None
+                or r.stats.get("tokens_by_model")]
+    dollars = [run_dollars(r.stats, prices) for r in recorded]
+    known = bool(dollars) and not any(d is None for d in dollars)
     return {"tokens": _avg([r.stats.get("tokens") for r in rows]),
-            "dollars": None if any(d is None for d in dollars) or not dollars else mean(dollars),
-            "dollars_total": None if any(d is None for d in dollars) or not dollars else sum(dollars),
+            "dollars": mean(dollars) if known else None,
+            "dollars_total": sum(dollars) if known else None,
+            "unpriced": len(rows) - len(recorded),
             "warehouse_s": _avg([r.stats.get("warehouse_seconds") for r in rows]),
             "pipeline_s": _avg([r.stats.get("pipeline_seconds") for r in rows]),
             "latency_s": _avg([r.stats.get("latency_s") for r in rows]),
@@ -227,11 +233,13 @@ def markdown(summary: dict) -> str:
     for kind, e in summary.items():
         c = e["cost"]
         lines.append(f"| {kind} | {_num(c['tokens'])} | {_num(c['dollars'], '${:.3f}')} | "
-                     f"{_num(c['dollars_total'], '${:.2f}')} | {_num(c['warehouse_s'], '{:.0f}')} | "
+                     f"{_num(c['dollars_total'], '${:.2f}')}{'*' if c.get('unpriced') else ''} | "
+                     f"{_num(c['warehouse_s'], '{:.0f}')} | "
                      f"{_num(c['pipeline_s'], '{:.0f}')} | {_num(c['latency_s'], '{:.0f}')} | "
                      f"{_num(c['rounds'], '{:.1f}')} | {_pct(c['escalation_rate'])} | {c['errors']} |")
     lines += ["", "dollars: tokens x config/prices.yaml (Vertex list prices; every input token at the full rate, so an "
-                  "upper bound); n/a where a model has no price."]
+                  "upper bound); n/a where a model has no price. * leaves out runs that failed before any usage "
+                  "was recorded (counted under errors)."]
     return "\n".join(lines)
 
 

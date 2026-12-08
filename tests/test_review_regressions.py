@@ -327,3 +327,19 @@ def test_drop_expectation_with_violations_fails_and_warn_is_informational(duck):
 def test_column_comments_must_name_output_columns(duck):
     art = GOOD.model_copy(update={"column_comments": {**GOOD.column_comments, "not_a_column": "x"}})
     assert "docs_columns_exist" in names(run_fast(duck, art, SPEC, "d1"))
+
+
+def test_time_range_month_buckets_with_string_results_from_the_warehouse():
+    """The warehouse returns every value as a string; the month-bucket branch compared '6' > 1 (TypeError in M4)."""
+    from types import SimpleNamespace
+    from agent.checker.constraints import _time_range
+    from agent.spec import TimeRange
+
+    class StrRunner:
+        def sql(self, statement, params=None, max_rows=50, raise_on_error=True):
+            return SimpleNamespace(error=None, rows=[["2024-01-01", "2024-06-01", "6", "0"]])
+
+    c = TimeRange(kind="time_range", column="pickup_month", start="2024-01-01", end="2024-06-30")
+    art = GOOD.model_copy(update={"output_name": "monthly"})
+    r = _time_range(StrRunner(), c, art, "scratch", ["pickup_month"], ["pickup_month"], "constraint_time_range")
+    assert r.passed and "month buckets present: 6 of 6" in r.details, r.details

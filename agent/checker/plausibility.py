@@ -149,6 +149,14 @@ def output_profile(runner: Runner, scratch: str, out_cols: list[str], grain: lis
     return CheckResult(name=name, passed=True, details="; ".join(parts))
 
 
+_NO_OUTLIER = re.compile(r"\b(no|without|don'?t|do not)\b[^.;]{0,30}\boutlier", re.I)
+
+
+def outlier_policy_stated(request: str | None) -> bool:
+    """True when the request itself says how to treat outliers ("Apply no (other) outlier filter")."""
+    return bool(request and _NO_OUTLIER.search(request))
+
+
 def spec_problems(runner: Runner, spec: RequestSpec) -> list[str]:
     """Data-backed problems with a draft spec, for the extractor's repair turn and the confirm screen."""
     problems: list[str] = []
@@ -182,6 +190,8 @@ def spec_problems(runner: Runner, spec: RequestSpec) -> list[str]:
                             f"values (e.g. 'Unknown', 'N/A') must stay, use rows_kept with a predicate such as "
                             f"\"{col} IN ('Unknown', 'N/A')\" instead (check the actual values first).")
 
+    if outlier_policy_stated(spec.verbatim_request):
+        return problems  # the analyst already decided about outliers: don't push the extractor to add a filter
     text = " ".join(spec.definitions.values()).lower()
     used = [c for c in base_cols if re.search(rf"\b{re.escape(c)}\b", text)]
     try:

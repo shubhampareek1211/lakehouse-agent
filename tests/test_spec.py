@@ -69,3 +69,60 @@ def test_validate_reports_unknown_columns_and_bad_ranges():
     problems = validate_spec(RequestSpec.model_validate(bad), KNOWN)
     text = " | ".join(p.problem for p in problems)
     assert "fare_amt" in text and "start is after end" in text and "needs min or max" in text
+
+
+def test_constraints_keyed_by_kind_are_normalized():
+    """M4: Gemini replied {"time_range": {...}} / {"rows_excluded": "..."}; the repair turn repeated it."""
+    from agent.spec import RequestSpec
+    spec = RequestSpec.model_validate({
+        "goal": "g", "output_name": "t", "grain": ["d"], "required_columns": ["d"], "verbatim_request": "r",
+        "constraints": [{"time_range": {"column": "d", "start": "2024-01-01", "end": "2024-06-30"}},
+                        {"rows_excluded": "trip_minutes <= 0"}, {"grain_unique": "d"}, {"nulls_kept": "zone"},
+                        {"kind": "naming"}]})
+    kinds = [c.kind for c in spec.constraints]
+    assert kinds == ["time_range", "rows_excluded", "grain_unique", "nulls_kept", "naming"]
+    assert spec.constraints[1].predicate == "trip_minutes <= 0" and spec.constraints[2].columns == ["d"]
+
+
+def test_unknown_wrapped_constraint_still_fails():
+    import pytest
+    from pydantic import ValidationError
+    from agent.spec import RequestSpec
+    with pytest.raises(ValidationError):
+        RequestSpec.model_validate({"goal": "g", "output_name": "t", "grain": [], "required_columns": [],
+                                    "verbatim_request": "r", "constraints": [{"made_up": "x"}]})
+
+
+def test_constraint_kind_under_another_key_is_normalized():
+    from agent.spec import RequestSpec
+    spec = RequestSpec.model_validate({
+        "goal": "g", "output_name": "t", "grain": ["d"], "required_columns": ["d"], "verbatim_request": "r",
+        "constraints": [{"type": "time_range", "column": "d", "start": "2024-01-01", "end": "2024-06-30"},
+                        {"name": "rows_excluded", "predicate": "x < 0"}]})
+    assert [c.kind for c in spec.constraints] == ["time_range", "rows_excluded"]
+    assert spec.constraints[1].predicate == "x < 0"
+
+
+def test_constraints_given_as_a_mapping_by_kind_are_normalized():
+    """13 repair turns (Dec 5-7): the model returned constraints as {kind: body} instead of a list."""
+    from agent.spec import RequestSpec
+    spec = RequestSpec.model_validate({
+        "goal": "g", "output_name": "t", "grain": ["d", "b"], "required_columns": ["d"], "verbatim_request": "r",
+        "constraints": {"time_range": {"column": "d", "start": "2024-01-01", "end": "2024-06-30"},
+                        "rows_excluded": ["trip_minutes <= 0", "trip_minutes > 300"],
+                        "rows_kept": "b IN ('Unknown', 'N/A')",
+                        "grain_unique": ["d", "b"],
+                        "naming": {"convention": "snake_case"}}})
+    got = [(c.kind, getattr(c, "predicate", None) or getattr(c, "columns", None) or getattr(c, "column", None))
+           for c in spec.constraints]
+    assert got == [("time_range", "d"), ("rows_excluded", "trip_minutes <= 0"), ("rows_excluded", "trip_minutes > 300"),
+                   ("rows_kept", "b IN ('Unknown', 'N/A')"), ("grain_unique", ["d", "b"]), ("naming", None)]
+
+
+def test_a_mapping_with_an_unknown_kind_still_fails():
+    import pytest
+    from pydantic import ValidationError
+    from agent.spec import RequestSpec
+    with pytest.raises(ValidationError):
+        RequestSpec.model_validate({"output_name": "t", "grain": [], "required_columns": [],
+                                    "constraints": {"made_up": "x"}})

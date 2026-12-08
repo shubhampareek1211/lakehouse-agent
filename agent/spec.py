@@ -9,7 +9,7 @@ from datetime import date
 from typing import Annotated, Literal
 
 import sqlglot
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlglot import exp
 
 
@@ -64,6 +64,49 @@ class Naming(BaseModel):
 Constraint = Annotated[RowsExcluded | RowsKept | NotNullKept | ColumnsPresent | GrainUnique | TimeRange
                        | ValueRange | Naming, Field(discriminator="kind")]
 
+# The one field a bare value stands for, per kind: {"rows_excluded": "fare_amount < 0"} means predicate=...
+_BARE_FIELD = {"rows_excluded": "predicate", "rows_kept": "predicate", "nulls_kept": "column",
+               "columns_present": "columns", "grain_unique": "columns", "naming": "convention"}
+_KINDS = set(_BARE_FIELD) | {"time_range", "value_range"}
+
+
+_COLUMN_LISTS = {"grain_unique", "columns_present"}  # their bare value is ONE constraint's list of columns
+
+
+def _constraints_from_mapping(m: dict) -> list:
+    """{"time_range": {...}, "rows_excluded": ["a", "b"]} -> one constraint per entry (13 repair turns, Dec 5-7).
+    A list holds several constraints of that kind, except for grain_unique / columns_present, where a list of
+    names is one constraint's columns. Each item is then unwrapped by _unwrap_constraint."""
+    out = []
+    for kind, body in m.items():
+        if isinstance(body, list) and not (kind in _COLUMN_LISTS and all(isinstance(x, str) for x in body)):
+            out += [{kind: item} for item in body]
+        else:
+            out.append({kind: body})
+    return out
+
+
+def _unwrap_constraint(c):
+    """Gemini sometimes keys a constraint by its kind ({"time_range": {...}}) or names it under another key
+    ({"type": "time_range", ...}) instead of {"kind": "time_range", ...}. The meaning is unambiguous, so normalize it rather than spend a repair turn (it repeated the same shape
+    in M4 and failed the run)."""
+    if not isinstance(c, dict) or "kind" in c:
+        return c
+    for alias in ("type", "name", "constraint"):  # {"type": "time_range", ...} -- seen in the M4 re-run
+        if c.get(alias) in _KINDS:
+            return {"kind": c[alias], **{k: v for k, v in c.items() if k != alias}}
+    if len(c) != 1:
+        return c
+    (kind, body), = c.items()
+    if kind not in _KINDS:
+        return c
+    if isinstance(body, dict):
+        return {"kind": kind, **body}
+    if kind in _BARE_FIELD:
+        field = _BARE_FIELD[kind]
+        return {"kind": kind, field: [body] if field == "columns" and isinstance(body, str) else body}
+    return c
+
 
 class RequestSpec(BaseModel):
     goal: str = Field(description="One line: what the analyst wants")
@@ -78,7 +121,16 @@ class RequestSpec(BaseModel):
                                                     ". Confirmed by the human, so builder and critic must follow it.")
     unverifiable: list[str] = Field(default_factory=list,
                                     description="Parts of the request the constraint types cannot express")
-    verbatim_request: str = Field(description="The analyst's request, exactly as typed. Never edited.")
+    verbatim_request: str = Field("", description="The analyst's request, exactly as typed. Never edited (set by code).")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_constraints(cls, data):
+        if isinstance(data, dict) and isinstance(data.get("constraints"), dict):
+            data = {**data, "constraints": _constraints_from_mapping(data["constraints"])}
+        if isinstance(data, dict) and isinstance(data.get("constraints"), list):
+            data = {**data, "constraints": [_unwrap_constraint(c) for c in data["constraints"]]}
+        return data
 
     @field_validator("output_name")
     @classmethod
