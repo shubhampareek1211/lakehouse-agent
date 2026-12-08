@@ -49,7 +49,7 @@ cmd_setup() {
   if ! exists iam service-accounts describe "$RUNTIME_SA"; then
     gc iam service-accounts create "$RUNTIME_SA_NAME" --display-name="Lakehouse Agent (Cloud Run runtime)"
   fi
-  # Gemini (ADK) and DeepSeek MaaS (LiteLLM) both call Vertex AI with this identity (ADC on Cloud Run).
+  # Gemini (ADK and the LiteLLM critic) and DeepSeek MaaS (LiteLLM) all call Vertex AI with this identity (ADC on Cloud Run).
   local vp; vp="$(vertex_project)"
   run "$GCLOUD" projects add-iam-policy-binding "$vp" --member="serviceAccount:$RUNTIME_SA" \
     --role=roles/aiplatform.user --condition=None --format=none

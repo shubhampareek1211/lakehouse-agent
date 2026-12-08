@@ -173,7 +173,7 @@ async def investigate(ctx, feedback: list | None, previous: Diagnosis | None, si
 
 async def review(ctx, diag: Diagnosis, checks: list, silver_text: str):
     from agent.critic import CriticVerdict
-    from agent.llm import deepseek_json
+    from agent.llm import critic_json
     prompt = CRITIC_PROMPT.format(
         request=ctx.request, diagnosis=json.dumps(diag.public() | {"notes": diag.notes}, indent=1),
         diff=patch_diff(silver_text, diag.fix),
@@ -184,7 +184,7 @@ async def review(ctx, diag: Diagnosis, checks: list, silver_text: str):
     last_error = ""
     for _ in range(2):  # one retry on an unparseable reply
         try:
-            verdict = CriticVerdict.model_validate(await deepseek_json(prompt, ctx.usage))
+            verdict = CriticVerdict.model_validate(await critic_json(prompt, ctx.usage, model=config.OPS_CRITIC_MODEL))
             if verdict.verdict == "revise" and not verdict.high():
                 verdict = verdict.model_copy(update={"verdict": "approve"})  # only high issues block
             return verdict

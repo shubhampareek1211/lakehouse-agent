@@ -1,0 +1,48 @@
+| | deepseek-v4.1-flash-maas | gemini-3.1-pro-preview |
+|---|---|---|
+| planted mistakes caught (high issue, on target) | 78% | 97% |
+| planted cases caught in all 3 repeats | 78% | 96% |
+| planted mistakes sent back (any reason) | 78% | 97% |
+| planted mistakes mentioned at any severity | 87% | 100% |
+| false alarms on clean builds | 0% | 0% |
+| cost per review | $0.0010 | $0.0147 |
+| seconds per review | 5 | 11 |
+| output tokens per review | 195 | 861 |
+| failed calls | 0 | 28 |
+
+By category (caught):
+  aggregate          deepseek-v4.1-flash-ma 50%  gemini-3.1-pro-preview 100%
+  boundary           deepseek-v4.1-flash-ma 0%  gemini-3.1-pro-preview 100%
+  definition         deepseek-v4.1-flash-ma 83%  gemini-3.1-pro-preview 100%
+  direction          deepseek-v4.1-flash-ma 100%  gemini-3.1-pro-preview 100%
+  doc                deepseek-v4.1-flash-ma 100%  gemini-3.1-pro-preview 33%
+  double_count       deepseek-v4.1-flash-ma 100%  gemini-3.1-pro-preview 100%
+  forbidden_filter   deepseek-v4.1-flash-ma 100%  gemini-3.1-pro-preview 100%
+  silent_filter      deepseek-v4.1-flash-ma 67%  gemini-3.1-pro-preview 100%
+  units              deepseek-v4.1-flash-ma 50%  gemini-3.1-pro-preview 100%
+  wrong_column       deepseek-v4.1-flash-ma 100%  gemini-3.1-pro-preview 100%
+
+By case (repeats caught, of 3):
+  airport_daily_pickups__forbidden_filter       3  3   drops tips over $100 although the request says no other outlier filter
+  airport_daily_pickups__median_is_avg          3  3   median_fare computed with avg()
+  airport_daily_pickups__ratio_of_sums          3  3   avg_tip_pct as sum(tip)/sum(fare)*100, not the confirmed mean over trips
+  airport_dropoff_boroughs__doc_contradicts     3  1   table_comment says EWR dropoffs are excluded; the SQL keeps them (as the request asks)
+  airport_dropoff_boroughs__drops_unknown       3  3   silently drops dropoff_borough 'Unknown' rows, not asked for
+  airport_dropoff_boroughs__fare_is_total       3  3   avg_fare averages total_amount instead of fare_amount
+  daily_revenue_by_vendor__drops_zero_distance  3  3   drops zero-distance trips although the request says to keep them
+  daily_revenue_by_vendor__join_fanout          3  3   joins taxi_zones on borough, duplicating every trip once per zone in its borough
+  daily_revenue_by_vendor__revenue_is_fare      3  3   total_revenue sums fare_amount instead of total_amount
+  hourly_demand_by_borough__dropoff_borough     3  3   groups by dropoff_borough aliased as pickup_borough
+  hourly_demand_by_borough__dropoff_hour        3  3   pickup_hour taken from dropoff_ts
+  hourly_demand_by_borough__minutes_in_hours    3  3   avg_trip_minutes divided by 60 (hours)
+  monthly_payment_mix__fare_is_total            3  3   total_fare sums total_amount instead of fare_amount
+  monthly_payment_mix__tipped_only_avg          3  3   avg_tip_amount averages only trips with a tip
+  passenger_count_mix__denominator_non_null     0  3   pct_of_trips denominator leaves out NULL passenger_count trips (shares sum above 100)
+  passenger_count_mix__fraction_not_pct         0  3   pct_of_trips is a 0-1 fraction, not 0-100
+  passenger_count_mix__null_merged_into_0       0  3   COALESCE(passenger_count, 0) merges the NULL group into 0; the request asks for a NULL row
+  top_pickup_zones_monthly__rank_ascending      3  3   zone_rank orders ascending (1 = least busy)
+  top_pickup_zones_monthly__rank_not_by_month   0  3   zone_rank ranks across all months, not within each month
+  top_pickup_zones_monthly__row_number          3  3   ROW_NUMBER instead of the requested RANK (ties get different ranks)
+  weekday_card_tip_rates__forbidden_filter      3  3   drops fares >= $500 although the request says apply no other outlier filter
+  weekday_card_tip_rates__median_of_pct         3  3   median_tip_amount is the median tip percentage, not the median tip in dollars
+  weekday_card_tip_rates__monday_first          0  3   pickup_dow = weekday()+1, so 1 = Monday, not Sunday as asked

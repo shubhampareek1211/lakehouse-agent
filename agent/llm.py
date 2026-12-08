@@ -1,7 +1,8 @@
 """Model access, token/cost accounting and MLflow tracing (brief §3, §8).
 
   gemini(name)          ADK model object for Gemini on Vertex, with retries on 429/5xx (pattern from Pulse)
-  deepseek_json(...)    the critic's model (DeepSeek on Vertex MaaS via LiteLLM), JSON output, usage recorded
+  critic_json(...)      one JSON-mode call to a critic model via LiteLLM (Gemini 3.1 Pro / DeepSeek MaaS on Vertex),
+                        usage recorded under that model's name
   Usage                 tokens per model + dollars from config/prices.yaml (null prices -> cost "n/a")
   span(...)             MLflow span to the Databricks experiment; a no-op if tracing is unavailable
 """
@@ -68,18 +69,20 @@ class Usage:
                 "llm_seconds": round(self.llm_seconds, 1)}
 
 
-async def deepseek_json(prompt: str, usage: Usage, temperature: float = 0.2) -> dict[str, Any]:
-    """One JSON-mode call to the critic model. Raises ValueError if the reply is not a JSON object."""
+async def critic_json(prompt: str, usage: Usage, model: str | None = None, temperature: float = 0.2) -> dict[str, Any]:
+    """One JSON-mode call to a critic model (default config.CRITIC_MODEL). Raises on an API error, and ValueError if
+    the reply is not a JSON object."""
     import litellm
     litellm.suppress_debug_info = True
+    model = model or config.CRITIC_MODEL
     t0 = time.monotonic()
-    with span("critic_llm", "LLM", {"model": config.CRITIC_MODEL, "prompt_chars": len(prompt)}) as s:
+    with span("critic_llm", "LLM", {"model": model, "prompt_chars": len(prompt)}) as s:
         out = await litellm.acompletion(
-            model=config.CRITIC_MODEL, vertex_location=config.CRITIC_LOCATION,
+            model=model, vertex_location=config.CRITIC_LOCATION,
             vertex_project=os.environ.get("GOOGLE_CLOUD_PROJECT"), messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"}, temperature=temperature, timeout=180, num_retries=2)
         u = getattr(out, "usage", None)
-        usage.add(config.CRITIC_MODEL, getattr(u, "prompt_tokens", 0), getattr(u, "completion_tokens", 0),
+        usage.add(model, getattr(u, "prompt_tokens", 0), getattr(u, "completion_tokens", 0),
                   time.monotonic() - t0)
         text = out.choices[0].message.content or ""
         if s:

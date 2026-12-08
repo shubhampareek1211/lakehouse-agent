@@ -82,16 +82,22 @@ def main(llm: bool) -> int:
             r = client.models.generate_content(model=config.BUILDER_MODEL, contents="Reply with the word OK.")
             return f"{config.BUILDER_MODEL}: {r.text.strip()[:20]!r}"
 
-        def _deepseek():
-            import litellm
-            litellm.suppress_debug_info = True
-            r = litellm.completion(model=config.CRITIC_MODEL, vertex_location=config.CRITIC_LOCATION,
-                                   vertex_project=os.environ.get("GOOGLE_CLOUD_PROJECT"),
-                                   messages=[{"role": "user", "content": "Reply with the word OK."}],
-                                   timeout=60, num_retries=1)
-            return f"{config.CRITIC_MODEL}: {r.choices[0].message.content.strip()[:20]!r}"
+        def _litellm(model):
+            def probe():
+                import litellm
+                litellm.suppress_debug_info = True
+                r = litellm.completion(model=model, vertex_location=config.CRITIC_LOCATION,
+                                       vertex_project=os.environ.get("GOOGLE_CLOUD_PROJECT"),
+                                       messages=[{"role": "user", "content": "Reply with the word OK."}],
+                                       timeout=60, num_retries=1)
+                return f"{model}: {(r.choices[0].message.content or '').strip()[:20]!r}"
+            return probe
         check("builder model (Gemini, Vertex)")(_gemini)
-        check("critic model (DeepSeek, Vertex MaaS)")(_deepseek)
+        check("critic model (Vertex via LiteLLM)")(_litellm(config.CRITIC_MODEL))
+        if config.CRITIC_FALLBACK_MODEL:
+            check("critic fallback model (Vertex via LiteLLM)")(_litellm(config.CRITIC_FALLBACK_MODEL))
+        if config.OPS_CRITIC_MODEL not in (config.CRITIC_MODEL, config.CRITIC_FALLBACK_MODEL):
+            check("ops critic model (Vertex via LiteLLM)")(_litellm(config.OPS_CRITIC_MODEL))
 
     width = max(len(n) for n, _, _ in RESULTS)
     for name, ok, detail in RESULTS:

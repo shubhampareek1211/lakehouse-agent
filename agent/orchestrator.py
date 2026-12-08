@@ -136,7 +136,7 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
                 feedback = failed
                 continue
 
-            # 3. Critic (DeepSeek; sees only request, spec, artifacts, check results)
+            # 3. Critic (Gemini 3.1 Pro, DeepSeek fallback; sees only request, spec, artifacts, check results)
             if use_critic:
                 verdict, why = await _phase(ctx, "critic", critic.review(ctx, spec, art, checks))
                 if why:

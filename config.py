@@ -45,7 +45,12 @@ os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
 os.environ.setdefault("GOOGLE_CLOUD_LOCATION", "global")
 BUILDER_MODEL = _opt("BUILDER_MODEL", "gemini-3.5-flash")
 SPEC_MODEL = _opt("SPEC_MODEL", BUILDER_MODEL)
-CRITIC_MODEL = _opt("CRITIC_MODEL", "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas")
+# Build critic: Gemini 3.1 Pro caught 97% of planted mistakes vs DeepSeek 78%, both with 0 false alarms
+# (evals/critic_swap). DeepSeek stays as the fallback when a Gemini call fails (e.g. a 429 on the preview model),
+# and as the ops critic, which was tuned and evaluated with it (ops 100% in M4).
+CRITIC_MODEL = _opt("CRITIC_MODEL", "vertex_ai/gemini-3.1-pro-preview")
+CRITIC_FALLBACK_MODEL = _opt("CRITIC_FALLBACK_MODEL", "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas")
+OPS_CRITIC_MODEL = _opt("OPS_CRITIC_MODEL", "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas")
 CRITIC_LOCATION = _opt("CRITIC_LOCATION", "global")
 
 # Limits (brief §2) ----------------------------------------------------------------------------------

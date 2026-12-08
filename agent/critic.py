@@ -1,4 +1,9 @@
-"""Critic (brief §6): DeepSeek on Vertex, a different model family from the Gemini builder.
+"""Critic (brief §6): Gemini 3.1 Pro on Vertex (config.CRITIC_MODEL), with DeepSeek MaaS as the fallback.
+
+The brief chose DeepSeek, a different family from the Gemini builder. A direct test (evals/critic_swap: 23 planted
+mistakes that pass every code check, plus 16 clean builds) found Gemini 3.1 Pro caught 97% vs DeepSeek's 78%,
+both with 0 false alarms, so it is now the primary critic. If it fails twice (e.g. a 429 on the preview model),
+DeepSeek reviews instead, so a capacity error never escalates a run on its own.
 
 Sees ONLY the verbatim request, the confirmed spec, the final artifacts and the checker results; never the
 builder's reasoning. Judges what code cannot: intent match, sensible definitions, naming, documentation, and whether the
@@ -10,9 +15,11 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+import config
+
 from agent.artifacts import BuildArtifacts, CheckResult
 from agent.context import RunContext
-from agent.llm import deepseek_json
+from agent.llm import critic_json
 from agent.spec import RequestSpec
 
 
@@ -27,6 +34,7 @@ class CriticVerdict(BaseModel):
     verdict: Literal["approve", "revise"]
     issues: list[Issue] = []
     summary: str = ""
+    model: str = ""  # which model gave this verdict (set by code, not by the model)
 
     def high(self) -> list[Issue]:
         return [i for i in self.issues if i.severity == "high"]
@@ -95,15 +103,32 @@ async def review(ctx: RunContext, spec: RequestSpec, art: BuildArtifacts, checks
                          for c in checks),
         earlier=json.dumps([{"round": r, "verdict": v.get("verdict"), "issues": v.get("issues")}
                             for r, v in sorted(ctx.verdicts.items())], indent=1) or "none")
-    await ctx.event("stage", {"stage": "critic", "text": "Critic reviewing (DeepSeek)"})
-    last_error = ""
-    for _ in range(2):  # one retry on an unparseable reply
-        try:
-            verdict = CriticVerdict.model_validate(await deepseek_json(prompt, ctx.usage))
-            if verdict.verdict == "revise" and not verdict.high():
-                verdict = verdict.model_copy(update={"verdict": "approve"})  # only high issues block
-            return verdict
-        except Exception as e:
-            last_error = f"{type(e).__name__}: {str(e)[:200]}"
-    return CriticVerdict(verdict="revise", summary=f"critic failed twice ({last_error}); escalating to a human",
-                         issues=[])
+    models = [config.CRITIC_MODEL]
+    if config.CRITIC_FALLBACK_MODEL and config.CRITIC_FALLBACK_MODEL != config.CRITIC_MODEL:
+        models.append(config.CRITIC_FALLBACK_MODEL)
+    errors: list[str] = []
+    for n, model in enumerate(models):
+        await ctx.event("stage", {"stage": "critic", "text": f"Critic reviewing ({label(model)})"})
+        for _ in range(2):  # one retry (unparseable reply, or an API error litellm's own retries didn't clear)
+            try:
+                verdict = CriticVerdict.model_validate(await critic_json(prompt, ctx.usage, model=model))
+                if verdict.verdict == "revise" and not verdict.high():
+                    verdict = verdict.model_copy(update={"verdict": "approve"})  # only high issues block
+                return verdict.model_copy(update={"model": model})
+            except Exception as e:
+                errors.append(f"{label(model)}: {type(e).__name__}: {str(e)[:200]}")
+        if n + 1 < len(models):
+            await ctx.event("warn", {"text": f"{label(model)} failed twice ({errors[-1][:160]}); "
+                                             f"{label(models[n + 1])} reviews instead"})
+    return CriticVerdict(verdict="revise", summary=f"critic failed ({'; '.join(errors[-2:])}); escalating to a "
+                                                   f"human", issues=[])
+
+
+def label(model: str) -> str:
+    """Short display name for a critic model id."""
+    m = model.lower()
+    if "gemini-3.1-pro" in m:
+        return "Gemini 3.1 Pro"
+    if "deepseek" in m:
+        return "DeepSeek"
+    return model.rsplit("/", 1)[-1]

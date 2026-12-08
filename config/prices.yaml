@@ -13,3 +13,9 @@ gemini-3.5-flash:
 vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas:
   input: 0.30
   output: 1.20
+# Build critic since 2026-12-07. Source: LiteLLM's model price table (litellm.model_cost, read 2026-12-07); the
+# Billing Catalog API refused this account that day. LiteLLM's figures for the two models above match the
+# Billing Catalog exactly. Thinking tokens are billed as output.
+vertex_ai/gemini-3.1-pro-preview:
+  input: 2.00
+  output: 12.00
