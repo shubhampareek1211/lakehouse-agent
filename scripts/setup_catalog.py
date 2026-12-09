@@ -35,6 +35,8 @@ AGENT_OPS_TABLES = {
     "injected_faults": "fault_id STRING, ts TIMESTAMP, fault_type STRING, file STRING, status STRING, "
                        "payload STRING",
     "tool_cache": "cache_key STRING, ts TIMESTAMP, tool STRING, payload STRING",
+    # one row per action a web visitor takes, keyed by their anonymous session (agent/session_memory.py)
+    "session_actions": "session_id STRING, ts TIMESTAMP, kind STRING, run_id STRING, payload STRING",
 }
 CURRENT_VIEWS = {  # view -> (table, id column)
     "runs_current": ("runs", "run_id"),

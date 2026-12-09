@@ -13,7 +13,7 @@
     <div class="top-l">
       <a class="brand" href="/" aria-label="Lakehouse Agent, home">Lakehouse Agent</a>
       <nav class="nav" aria-label="Main">
-        {% for key, href, label in [("home", "/", "Home"), ("build", "/build", "Build"), ("explore", "/explore", "Explore"), ("ops", "/ops", "Ops"), ("history", "/history", "History")] %}
+        {% for key, href, label in [("home", "/", "Home"), ("build", "/build", "Build"), ("explore", "/explore", "Explore"), ("ops", "/ops", "Ops"), ("history", "/history", "History"), ("session", "/session", "Session")] %}
         <a href="{{ href }}"{% if active == key %} aria-current="page"{% endif %}>{{ label }}</a>
         {% endfor %}
       </nav>

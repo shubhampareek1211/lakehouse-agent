@@ -32,10 +32,13 @@ even in a dry run.
     about 5 to 15 s.
   - `--memory 1Gi --cpu 1 --concurrency 80 --cpu-boost`.
   - `--allow-unauthenticated`. The app has its own gates:
-    - Live runs (build, explore, ops investigation) need no passcode since 12/6, by the owner's decision: the daily
-      cap (`MAX_LIVE_RUNS_PER_DAY`) and the kill switch (`AGENT_KILL_SWITCH`) are the gates. `RUN_PASSCODE` is
-      still deployed but unused.
-    - `APPROVE_PASSCODE` for approve, reject and rollback.
+    - **No passcodes** (owner's decision: live runs since 12/6, decisions since 12/8). Anyone with the URL may start
+      runs, plant faults, and approve, reject or roll back. What gates spending is one daily budget of live actions
+      (`MAX_LIVE_RUNS_PER_DAY`: runs started, promotions, rollbacks, fault plants and resets) and the kill switch
+      (`AGENT_KILL_SWITCH`). What stays on decisions: approve must send the `artifact_hash` of the exact prod file it
+      was shown, names already in prod are refused, and every decision is recorded with the session that made it.
+    - Each browser gets an anonymous session (cookie `lh_session`); the home page shows only that session's work and
+      `/session` its timeline (`agent_ops.session_actions`).
     - `MCP_TOKEN` for `/mcp`.
 
     Replay of recorded runs is public on purpose.
@@ -53,12 +56,13 @@ even in a dry run.
 
   | Kind | Keys |
   |------|------|
-  | Secret | `DATABRICKS_CLIENT_SECRET`, `PROMOTER_CLIENT_SECRET`, `MCP_TOKEN`, `RUN_PASSCODE`, `APPROVE_PASSCODE` |
+  | Secret | `DATABRICKS_CLIENT_SECRET`, `PROMOTER_CLIENT_SECRET`, `MCP_TOKEN` |
   | Plain | Host, warehouse ID, client IDs, pipeline IDs, catalog, MLflow experiment, model names and locations, limits |
   | Not deployed | `ADMIN_PROFILE` (setup scripts only) |
 
   `deploy.sh` and `secrets.sh` warn about any `.env.example` key that is not classified in `infra/common.sh`.
-  Without `APPROVE_PASSCODE`, approvals are disabled. Without `PROMOTER_CLIENT_SECRET`, promotion fails.
+  Without `PROMOTER_CLIENT_SECRET`, promotion fails. The old `RUN_PASSCODE` / `APPROVE_PASSCODE` secrets are no
+  longer read; a revision deployed by `deploy.sh` stops mounting them.
 - **Continuous deploy: Cloud Build trigger, not GitHub Actions.** The reasons:
   - The build runs in the same project, so no GitHub-side secret or Workload Identity pool needs maintaining.
   - The trigger runs as a dedicated least-privilege SA, `lakehouse-agent-build`, with these roles:
@@ -132,19 +136,19 @@ After step 7, every push to `main` deploys. Avoid pushing during a live run: see
 | Check | Expected | Cost |
 |-------|----------|------|
 | `GET /health` | 200 `{"ok": true}` | free |
-| `GET /`, `/static/app.js` | 200 | free |
+| `GET /` (sets the `lh_session` cookie), `/static/app.js` | 200 | free |
 | stream ticket for an unknown purpose | 400, rejected before any Databricks call | free |
-| approve with a wrong approval passcode | 403 (503 if approvals are disabled) | free |
+| approve on a malformed run id | 404, rejected before any Databricks call | free |
 | `/mcp` without a token, or with a wrong token | 401 | free |
 | `/mcp` with `MCP_TOKEN`: `tools/list` | 200 with the tool list | free |
-| `GET /api/runs`, `/api/runs/<newest>`, `/runs/<newest>` without a passcode (replay) | 200 with events | warehouse wake-up |
+| `GET /api/runs`, `/api/runs/<newest>`, `/runs/<newest>` (replay) | 200 with events | warehouse wake-up |
 | `--live`: stream ticket, then a live explore run | stream ends without an `error` event | Vertex + warehouse |
 
 Manual check for the demo:
 
 1. Open the URL.
-2. On History, open a recorded run: it replays without a passcode.
-3. On Build, run the airport sample with the passcode.
+2. On History, open a recorded run: it replays.
+3. On Build, run the airport sample. On Session, the steps you took are listed.
 4. On the run page, check the approval view: prod file, expectations and `artifact_hash`.
 
 Approving promotes to prod, so do it only with the human's OK.
@@ -159,7 +163,7 @@ infra/deploy.sh latest                         # [outward] route traffic to the 
 ```
 
 Rolling back the service does not touch data. Undoing a promotion is the app's own Rollback action on the run
-page, which needs `APPROVE_PASSCODE`.
+page (no passcode; it counts toward the daily budget).
 
 **Secret rotation:** run `infra/secrets.sh <KEY>`, then `infra/deploy.sh deploy <current tag>`. Instances read
 `:latest` at start, so the new value needs a new revision.
@@ -188,7 +192,7 @@ Live runs then return 503. Replay keeps working.
   - Vertex tokens (Gemini, DeepSeek).
   - The Databricks SQL warehouse and pipelines.
 
-  `MAX_LIVE_RUNS_PER_DAY` and `AGENT_KILL_SWITCH` gate these (live runs need no passcode since 12/6). Public replay endpoints read
+  `MAX_LIVE_RUNS_PER_DAY` and `AGENT_KILL_SWITCH` gate these (no passcodes since 12/8). Public replay endpoints read
   `agent_ops`, so a crawler can wake the serverless warehouse. Responses are cached in process for up to
   30 minutes per key, and the warehouse auto-stops.
 - **Budget alert**: set one on the billing account. Pulse's outage on 2026-11-29 was a closed billing account: the

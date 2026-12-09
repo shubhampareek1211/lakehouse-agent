@@ -42,7 +42,10 @@ TRANSITIONS: dict[str, set[str]] = {
     "spec_confirmed": {"spec_confirmed", "building"},
     "building": {"awaiting_approval", "escalated", "failed"},
     "investigating": {"awaiting_approval", "escalated", "failed"},
-    "awaiting_approval": {"promoting", "rejected", "resolved"},
+    # discarded from a waiting state: closed without a decision (eval runs, and the one-off cleanup of runs left by
+    # evals and tests before sessions existed; scripts/close_stale_runs.py). Never offered in the UI.
+    "awaiting_approval": {"promoting", "rejected", "resolved", "discarded"},
+    "escalated": {"discarded"},
     "promoting": {"promoted", "promote_failed"},
     "promoted": {"rolled_back"},
     "promote_failed": {"rolled_back"},
@@ -91,14 +94,19 @@ class RunContext:
     result: dict[str, Any] = field(default_factory=dict)   # final answer / diagnosis / pipeline file, by mode
     emit: Emit = None
     facts: str = ""  # TABLE FACTS for the builder (agent/table_facts.py): measured once per build, never persisted
+    # The web session that started the run (agent/session_memory.py). Stored in the runs rows only, never in
+    # summary()/events, which are public replay: the id is the session's capability.
+    session_id: str | None = None
+    memory: str = ""  # the session's note for the explorer / spec reader (session_memory.context_for); not persisted
     _seq: int = 0
     _events: list[dict] = field(default_factory=list)
     _rows: dict[str, list[dict]] = field(default_factory=lambda: {"runs": [], "artifacts": [], "checks": []})
 
     @classmethod
-    def new(cls, mode: str, request: str, spec: RequestSpec | None = None, emit: Emit = None) -> "RunContext":
+    def new(cls, mode: str, request: str, spec: RequestSpec | None = None, emit: Emit = None,
+            session_id: str | None = None) -> "RunContext":
         ctx = cls(run_id=f"{mode}_{datetime.now(timezone.utc):%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}", mode=mode,
-                  request=request, spec=spec, emit=emit)
+                  request=request, spec=spec, emit=emit, session_id=session_id)
         ctx._record_status("created")
         return ctx
 
@@ -122,8 +130,9 @@ class RunContext:
 
     def _record_status(self, status: str, **extra) -> None:
         self.status = status
+        owner = {"session_id": self.session_id} if self.session_id else {}
         self._rows["runs"].append({"run_id": self.run_id, "seq": self._next(), "ts": _now(), "mode": self.mode,
-                                   "status": status, "payload": self.summary() | extra})
+                                   "status": status, "payload": self.summary() | owner | extra})
 
     def add_artifacts(self, art: BuildArtifacts) -> None:
         self.artifacts[self.round] = art
@@ -184,6 +193,7 @@ class RunContext:
         ctx = cls(run_id=run_id, mode=mode, request=p["request"],
                   spec=RequestSpec.model_validate(p["spec"]) if p.get("spec") else None, status=status,
                   round=p.get("rounds", 0), trace_id=p.get("trace_id"), result=p.get("result") or {},
+                  session_id=p.get("session_id"),
                   usage=Usage(tokens=u.get("tokens") or {}, llm_seconds=float(u.get("llm_seconds") or 0.0)),
                   started=time.monotonic() - float(p.get("seconds") or 0.0))
         art = db.sql(f"SELECT round, payload FROM {AGENT_OPS}.artifacts WHERE run_id = :r AND kind = 'build' "

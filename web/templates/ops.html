@@ -18,9 +18,7 @@
       {% endfor %}
     </fieldset>
     <div class="pad stack-s">
-      <div class="field person-field"><label for="opsPasscode">Approval passcode</label>
-        <input id="opsPasscode" class="input" type="password" name="approval_passcode" autocomplete="off" aria-describedby="opsPasscode-help">
-        <span id="opsPasscode-help" class="help">Planting and resetting start billable dev pipeline updates.</span></div>
+      <p class="help">Planting and resetting start billable dev pipeline updates; they count toward today's limit of live actions.</p>
       <div class="row"><button type="button" class="btn" id="injectBtn">Plant fault</button><button type="button" class="btn" id="resetBtn">Reset dev data</button></div>
       <p class="label">Reset deletes every planted file, restores the dev silver file and runs a full refresh of dev. It is billable and takes several minutes.</p>
       <div id="opsOut" role="status"></div>

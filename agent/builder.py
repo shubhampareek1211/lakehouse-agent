@@ -158,7 +158,9 @@ async def extract_spec(ctx: RunContext) -> tuple[RequestSpec, list[str]]:
     """Returns the spec and a list of problems (empty if it is fully checkable)."""
     await ctx.event("stage", {"stage": "spec", "text": "Extracting a typed spec from the request"})
     facts = await table_facts.for_run(ctx, table_facts.FACTS_TABLES)
-    head = f"{facts}\n\n" if facts else ""  # measured once; the repair pass below reuses it
+    # measured once; the repair pass below reuses it. The session note (agent/session_memory.py) comes first, so a
+    # follow-up ("the same table, but by week") can name what it refers to.
+    head = "".join(f"{part}\n\n" for part in (ctx.memory, facts) if part)
     spec = await _extract(ctx, f"{head}Analyst request:\n{ctx.request}")
     problems = await asyncio.to_thread(_spec_problems, spec)
     if any(not p.startswith("(") for p in problems):  # one repair turn (vacuous constraints, outliers, ...)
@@ -238,7 +240,7 @@ async def build(ctx: RunContext, feedback: list | None, previous: BuildArtifacts
 async def explore(ctx: RunContext) -> Answer:
     await ctx.event("stage", {"stage": "explorer", "text": "Exploring the data"})
     facts = await table_facts.for_run(ctx, table_facts.FACTS_TABLES)
-    prompt = (f"{facts}\n\n" if facts else "") + f"Question:\n{ctx.request}"
+    prompt = "".join(f"{part}\n\n" for part in (ctx.memory, facts) if part) + f"Question:\n{ctx.request}"
     # 16: passing M4 runs used 7-11 calls; a question that must fall back to bronze (silver drops the rows asked
     # about) ran out at 12 in 2 of 3 epochs.
     return await _run("Explorer", EXPLORE_INSTRUCTION, prompt, ctx, READ_ONLY, Answer, config.BUILDER_MODEL, 16)

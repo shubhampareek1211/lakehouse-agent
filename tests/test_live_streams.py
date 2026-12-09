@@ -11,6 +11,7 @@ import app as app_mod
 import config
 from agent.llm import Usage
 
+MINE = "s_" + "m" * 22   # a well-formed session id (agent/session_memory.SESSION_RE)
 RID = "build_1206_190248_04802d"
 
 
@@ -62,18 +63,23 @@ def test_watch_endpoint_resumes_from_after_or_last_event_id(monkeypatch):
         async def work(emit):
             for k in range(3):
                 await emit({"type": "stage", "text": f"s{k}"})
-        st = app_mod._start_stream("explore", work)
+        st = app_mod._start_stream("explore", work, None, MINE)
         while not st.done:
             await asyncio.sleep(0.01)
         return st
     st = asyncio.run(make())
     c = TestClient(app_mod.app)
+    c.cookies.set("lh_session", MINE)
     assert c.get("/api/streams/nope").status_code == 404
     assert [e.get("text") for e in _events(c.get(f"/api/streams/{st.sid}?after=2").text)][1:] == ["s2", None]
     r = c.get(f"/api/streams/{st.sid}", headers={"Last-Event-ID": "1"})
     assert [e.get("text") for e in _events(r.text)][1:3] == ["s1", "s2"] and "id: 2" in r.text
     live = c.get("/api/live").json()
     assert live[0]["sid"] == st.sid and live[0]["done"] is True and live[0]["mode"] == "explore"
+    other = TestClient(app_mod.app)
+    other.cookies.set("lh_session", "s_" + "z" * 22)
+    assert other.get("/api/live").json() == []                            # another session doesn't see it
+    assert other.get(f"/api/streams/{st.sid}?after=2").status_code == 200  # but may watch it by its id (free)
 
 
 def test_finished_streams_expire():
@@ -125,11 +131,14 @@ def test_runs_api_validates_filters(monkeypatch):
     monkeypatch.setattr(orch, "history", lambda *a: seen.append(a) or [])
     app_mod._cache.clear()
     c = TestClient(app_mod.app)
+    c.cookies.set("lh_session", MINE)
     assert c.get("/api/runs?before=yesterday").status_code == 400
     assert c.get("/api/runs?mode=hack&status=nope&q=%20").status_code == 200
-    assert seen[-1] == (50, None, None, None, None)
+    assert seen[-1] == (50, None, None, None, None, None)                  # everyone's runs by default
     c.get("/api/runs?limit=25&mode=ops&status=resolved&before=2026-12-07%2002:43:12.13")
-    assert seen[-1] == (25, "2026-12-07 02:43:12.13", "ops", "resolved", None)
+    assert seen[-1] == (25, "2026-12-07 02:43:12.13", "ops", "resolved", None, None)
+    c.get("/api/runs?mine=1")
+    assert seen[-1] == (50, None, None, None, None, MINE)                  # only this session's
 
 
 def test_home_summarises_the_newest_result_of_each_kind(monkeypatch):
@@ -137,7 +146,8 @@ def test_home_summarises_the_newest_result_of_each_kind(monkeypatch):
     runs = [{"run_id": "explore_1207_030112_be4066", "mode": "explore", "status": "answered", "ts": "t3", "request": "q"},
             {"run_id": "ops_1207_023415_35f74e", "mode": "ops", "status": "awaiting_approval", "ts": "t2", "request": "o"},
             {"run_id": RID, "mode": "build", "status": "promoted", "ts": "t1", "request": "b"}]
-    monkeypatch.setattr(orch, "history", lambda limit: runs)
+    asked = []
+    monkeypatch.setattr(orch, "history", lambda limit, session=None: asked.append(session) or runs)
     slow = {"type": "checks", "tier": "slow", "checks": [{"name": "pipeline_update_succeeds", "passed": True,
             "details": "update u: COMPLETED; rows written: {'cat.sandbox.t': 48}"}]}
     recs = {
@@ -156,7 +166,10 @@ def test_home_summarises_the_newest_result_of_each_kind(monkeypatch):
     monkeypatch.setattr(app_mod, "_run_record", lambda rid: recs[rid])
     app_mod._cache.clear()
     app_mod._streams.clear()
-    h = TestClient(app_mod.app).get("/api/home").json()
+    c = TestClient(app_mod.app)
+    c.cookies.set("lh_session", MINE)
+    h = c.get("/api/home").json()
+    assert asked == [MINE]                                                 # home shows this session's runs only
     assert h["waiting"]["run_id"] == "ops_1207_023415_35f74e" and h["latest"]["mode"] == "explore"
     b = h["build"]
     assert b["rows_in_dev"] == 48 and b["critic"] == "approve" and b["expectations"] == 2 and b["select_sql"].startswith("SELECT")
@@ -182,20 +195,24 @@ def test_pages_mark_the_current_nav_item_and_reject_bad_run_ids():
     assert len(radios) == 5 and sum(r.endswith(" checked>") for r in radios) == 1  # checked only when true
 
 
-def test_live_runs_need_no_passcode_but_keep_the_kill_switch_and_cap(monkeypatch):
+def test_live_actions_need_no_passcode_but_keep_the_kill_switch_and_one_daily_budget(monkeypatch):
     import mcp_server.databricks_client as dbc
     monkeypatch.setattr(config, "KILL_SWITCH", False)
     monkeypatch.setattr(config, "MAX_LIVE_RUNS_PER_DAY", 2)
-    counts = iter([0, 2])
-    monkeypatch.setattr(dbc, "client", lambda *a: SimpleNamespace(scalar=lambda *a, **k: next(counts)))
-    app_mod._check_live(None)                                   # no passcode: fine
+    counts, sql = iter([0, 2]), []
+    monkeypatch.setattr(dbc, "client", lambda *a: SimpleNamespace(
+        scalar=lambda st, *a, **k: sql.append(st) or next(counts)))
+    app_mod._check_live()                                       # no passcode: fine
     with pytest.raises(app_mod.HTTPException) as e:
-        app_mod._check_live("anything")                         # daily cap reached
+        app_mod._check_live()                                   # daily budget reached
     assert e.value.status_code == 429
+    # one budget: runs started, prod updates (promotions, rollbacks) and fault plants/resets
+    assert all(w in sql[0] for w in ("'created'", "'building'", "'promoting'", "'rolled_back'", "injected_faults"))
     monkeypatch.setattr(config, "KILL_SWITCH", True)
     with pytest.raises(app_mod.HTTPException) as e:
-        app_mod._check_live(None)
+        app_mod._check_live()
     assert e.value.status_code == 503
+    assert not hasattr(config, "APPROVE_PASSCODE") and not hasattr(config, "RUN_PASSCODE")
 
 
 def test_a_taken_table_name_gets_a_free_suffix(monkeypatch):
@@ -239,7 +256,7 @@ def test_home_waits_only_on_decisions_not_on_drafts(monkeypatch):
     from agent import orchestrator as orch
     runs = [{"run_id": "build_1207_035803_4504f2", "mode": "build", "status": "awaiting_spec_confirmation", "ts": "t9"},
             {"run_id": RID, "mode": "build", "status": "promoted", "ts": "t1"}]
-    monkeypatch.setattr(orch, "history", lambda limit: runs)
+    monkeypatch.setattr(orch, "history", lambda limit, session=None: runs)
     monkeypatch.setattr(app_mod, "_run_record", lambda rid: {"run_id": rid, "status": "promoted", "ts": "t1",
                                                               "summary": {"result": {}}, "events": []})
     app_mod._cache.clear()

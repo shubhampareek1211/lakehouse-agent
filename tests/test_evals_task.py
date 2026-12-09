@@ -31,14 +31,15 @@ class FakeOrchestrator:
     """Records calls; build returns the reference query itself as the agent's output (so reference_diff passes)."""
 
     def __init__(self, events=()):
-        self.calls, self.env_seen, self.events = [], [], list(events)
+        self.calls, self.env_seen, self.events, self.sessions = [], [], list(events), []
 
     async def _emit_all(self, emit):
         for ev in self.events:
             await emit(ev)
 
-    async def propose_spec(self, request, emit=None):
+    async def propose_spec(self, request, emit=None, session_id=None):
         self.calls.append(("propose_spec", request))
+        self.sessions.append(session_id)
         self.env_seen.append(os.environ.get("LAKEHOUSE_EVAL_CACHE"))
         t = next(t for t in load_tasks("spec") if t.request == request)
         return FakeCtx("build", request, "awaiting_spec_confirmation", spec=t.gold_spec), []
@@ -51,13 +52,15 @@ class FakeOrchestrator:
                              select_sql="SELECT * FROM src")
         return FakeCtx("build", t.request, "awaiting_approval", {"output_name": spec.output_name}, spec, art)
 
-    async def run_explore(self, question, emit=None):
+    async def run_explore(self, question, emit=None, session_id=None):
         self.calls.append(("run_explore", question))
+        self.sessions.append(session_id)
         await self._emit_all(emit)
         return FakeCtx("explore", question, "answered", {"answer": {"answer": "none"}, "verified": True})
 
-    async def run_ops(self, request=None, emit=None, use_critic=True, run_slow_tier=True):
+    async def run_ops(self, request=None, emit=None, use_critic=True, run_slow_tier=True, session_id=None):
         self.calls.append(("run_ops", request, use_critic, run_slow_tier))
+        self.sessions.append(session_id)
         self.env_seen.append(os.environ.get("LAKEHOUSE_EVAL_CACHE"))
         diag = {"category": "null_spike", "affected_column": "pickup_location_id", "evidence": "30% null",
                 "root_cause": "bad file", "fix_summary": "quarantine"}
@@ -89,7 +92,9 @@ def fakes(monkeypatch):
     monkeypatch.setattr(scorers, "warehouse", lambda: lake)
     monkeypatch.setattr(T, "guard_events", lambda run_id: [])
     monkeypatch.setattr(T, "_usage_now", lambda: {"sql_seconds": 0.0, "pipeline_seconds": 0.0})
-    return SimpleNamespace(orch=orch, faults=faults, lake=lake)
+    closed = []
+    monkeypatch.setattr(T, "_close_run", lambda run_id, status: closed.append((run_id, status)))
+    return SimpleNamespace(orch=orch, faults=faults, lake=lake, closed=closed)
 
 
 def one(kind, id_=None, pilot=False):
@@ -156,3 +161,20 @@ def test_inspect_end_to_end_offline_and_report(fakes, tmp_path):
     assert s["ablation"]["within_margin"] and s["cost"]["tokens"] == 1200
     assert "| build | 2 | 4 | 100%" in report.markdown(report.summarize(rows))
     assert not any(c[0] == "promote" for c in fakes.orch.calls)
+
+
+def test_eval_runs_carry_the_eval_session_and_are_closed_after_recording(fakes):
+    rec = asyncio.run(T.run_sample(one("build", "build_daily_revenue_by_vendor"), critic=False))
+    assert rec["status"] == "awaiting_approval"            # scored as reached ...
+    assert fakes.closed == [(rec["run_id"], "awaiting_approval")]   # ... then closed: never waits on a person
+    asyncio.run(T.run_sample(one("explore")))
+    assert fakes.closed[-1][1] != "answered" and len(fakes.closed) == 1   # finished runs are left alone
+    assert set(fakes.orch.sessions) == {T.EVAL_SESSION} and T.EVAL_SESSION == "eval"
+
+
+def test_a_failed_close_is_recorded_not_raised(fakes, monkeypatch):
+    def broken(run_id, status):
+        raise RuntimeError("warehouse down")
+    monkeypatch.setattr(T, "_close_run", broken)
+    rec = asyncio.run(T.run_sample(one("build", "build_daily_revenue_by_vendor"), critic=False))
+    assert rec["status"] == "awaiting_approval" and rec["close_error"].startswith("RuntimeError")

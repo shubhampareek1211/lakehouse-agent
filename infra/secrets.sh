@@ -3,7 +3,7 @@
 #
 #   export PROJECT_ID=<gcp project>
 #   infra/secrets.sh                 all secret keys (see SECRET_KEYS in infra/common.sh)
-#   infra/secrets.sh RUN_PASSCODE    only the named keys (rotation)
+#   infra/secrets.sh MCP_TOKEN       only the named keys (rotation)
 #
 # Each value goes from python-dotenv straight into `gcloud secrets versions add --data-file=-` through a pipe: it is
 # never an argument, a shell variable, a log line or a file. Secret ids are lakehouse-<key, lowercase, dashes>.

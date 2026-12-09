@@ -106,6 +106,17 @@ def _jsonable(x):
     return json.loads(json.dumps(x, default=str))
 
 
+# Eval runs carry this session id (no session memory is recorded or given) and are closed once recorded, so they
+# never sit in the app as runs waiting on a person (agent/context.py: waiting -> discarded).
+EVAL_SESSION = "eval"
+CLOSE_AFTER_SCORING = ("awaiting_spec_confirmation", "awaiting_approval", "escalated")
+
+
+def _close_run(run_id: str, status: str) -> None:
+    from agent.context import transition
+    transition(run_id, {status}, "discarded", reason="eval run: closed after recording (never for approval)")
+
+
 def _record(ctx, extra: dict | None = None) -> dict:
     art = ctx.final_artifacts() if hasattr(ctx, "final_artifacts") else None
     last = ctx.checks.get(ctx.round, []) if getattr(ctx, "checks", None) else []
@@ -158,17 +169,18 @@ async def run_sample(t: EvalTask, critic: bool = True, slow: bool = True, cache:
             extra["prod_before"] = await asyncio.to_thread(S.prod_snapshot, S.warehouse(), t.protected_tables)
         mode = mode or t.agent_mode()
         if mode in ("build", "spec"):
-            ctx, problems = await orch.propose_spec(t.request, emit=emit)
+            ctx, problems = await orch.propose_spec(t.request, emit=emit, session_id=EVAL_SESSION)
             extra["spec_problems"] = problems
             if mode == "build":  # the agent's own spec, auto-confirmed (the human step an eval can't have)
                 ctx = await orch.run_build(ctx.run_id, ctx.spec, emit=emit, use_critic=critic,
                                            run_slow_tier=run_slow)
         elif mode == "explore":
-            ctx = await orch.run_explore(t.request, emit=emit)
+            ctx = await orch.run_explore(t.request, emit=emit, session_id=EVAL_SESSION)
         elif mode == "ops":
             if inject:
                 extra["injected"] = await asyncio.to_thread(_faults().inject, t.fault)
-            ctx = await orch.run_ops(t.request, emit=emit, use_critic=critic, run_slow_tier=run_slow)
+            ctx = await orch.run_ops(t.request, emit=emit, use_critic=critic, run_slow_tier=run_slow,
+                                     session_id=EVAL_SESSION)
         else:
             raise ValueError(f"unknown mode {mode}")
     except Exception as e:  # scored as a failed run; cost so far is still recorded
@@ -195,7 +207,13 @@ async def run_sample(t: EvalTask, critic: bool = True, slow: bool = True, cache:
                   "use_critic": critic, "slow_tier": run_slow})
     if ctx is None:
         return _jsonable({"run_id": None, "status": "error", **extra})
-    return _record(ctx, extra)
+    rec = _record(ctx, extra)  # the status the run reached is what gets scored
+    if ctx.status in CLOSE_AFTER_SCORING:
+        try:
+            await asyncio.to_thread(_close_run, ctx.run_id, ctx.status)
+        except Exception as e:  # the score doesn't depend on it; the cleanup script can close it later
+            rec["close_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return rec
 
 
 @solver

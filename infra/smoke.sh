@@ -5,10 +5,10 @@
 #   infra/smoke.sh            free checks + replay (replay reads agent_ops: wakes the SQL warehouse briefly)
 #   infra/smoke.sh --live     also one live explore run (BILLABLE: Vertex LLM calls + warehouse)
 #
-# Checks: /health; front page and static files; unknown stream purpose -> 400 and wrong approval passcode -> 403/503
-# (both rejected before any Databricks call); /mcp without or with a wrong token -> 401; /mcp with MCP_TOKEN lists
-# tools; replay of the newest recorded run without a passcode. Tokens and passcodes come from .env through a pipe
-# (curl -H @- / --data @-), never as arguments or output.
+# Checks: /health; front page (sets a session cookie) and static files; unknown stream purpose -> 400 and approve on
+# a malformed run id -> 404 (both rejected before any Databricks call); /mcp without or with a wrong token -> 401;
+# /mcp with MCP_TOKEN lists tools; replay of the newest recorded run. There are no passcodes (12/8). Tokens come
+# from .env through a pipe (curl -H @- / --data @-), never as arguments or output.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 LIVE=0
@@ -41,12 +41,14 @@ json_field() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); prin
 # --- free: no Databricks, no LLM
 check "health" "200" "$URL/health"
 grep -q '"ok":true' "$OUT" || { log "FAIL health body"; FAILS=$((FAILS + 1)); }
-check "front page" "200" "$URL/"
+check "front page" "200" "$URL/" -D "$OUT.headers"
+grep -qi '^set-cookie: lh_session=s_' "$OUT.headers" || { log "FAIL front page sets no session cookie"; FAILS=$((FAILS + 1)); }
+rm -f "$OUT.headers"
 check "static app.js" "200" "$URL/static/app.js"
 check "unknown stream purpose rejected" "400" -X POST "$URL/api/stream-ticket" -H 'Content-Type: application/json' \
   --data '{"purpose": "smoke-test"}'
-check "approval passcode rejected" "403 503" -X POST "$URL/api/runs/smoke_0000_000000_000000/approve" \
-  -H 'Content-Type: application/json' --data '{"passcode": "wrong-smoke-test", "artifact_hash": ""}'
+check "approve on a malformed run id -> 404" "404" -X POST "$URL/api/runs/not-a-run/approve" \
+  -H 'Content-Type: application/json' --data '{"artifact_hash": ""}'
 MCP_INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}'
 MCP_LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 check "/mcp without token -> 401" "401" -X POST "$URL/mcp" -H 'Content-Type: application/json' --data "$MCP_INIT"
@@ -63,10 +65,10 @@ else
 fi
 
 # --- replay: public, reads agent_ops (warehouse)
-check "history (replay list, no passcode)" "200" "$URL/api/runs?limit=5"
+check "history (replay list)" "200" "$URL/api/runs?limit=5"
 RUN_ID="$(json_field 'd[0]["run_id"] if d else ""' 2>/dev/null || true)"
 if [[ -n "$RUN_ID" ]]; then
-  check "replay run $RUN_ID (no passcode)" "200" "$URL/api/runs/$RUN_ID"
+  check "replay run $RUN_ID" "200" "$URL/api/runs/$RUN_ID"
   log "     events in replay: $(json_field 'len(d.get("events", []))' 2>/dev/null || echo '?')"
   check "run page $RUN_ID" "200" "$URL/runs/$RUN_ID"
 else

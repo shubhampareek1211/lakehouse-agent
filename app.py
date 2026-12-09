@@ -1,25 +1,30 @@
 """Lakehouse Agent web app (FastAPI + Jinja2 + plain JS) and the MCP server at /mcp.
 
-Pages:  /  (what it is, who it's for, how to use)   /build   /explore   /ops   /history   /runs/{id}
-API:    POST /api/spec                 extract a typed spec from a request (passcode)
-        POST /api/runs/{id}/confirm    store the human-confirmed spec (passcode)
-        GET  /api/runs/{id}/build      SSE: start the generator/critic loop (passcode) and stream it; the service runs
+Pages:  /  (this session's work)   /build   /explore   /ops   /history   /session   /runs/{id}
+Sessions: every browser gets an anonymous session (cookie lh_session, agent/session_memory.py): its runs and actions
+        are stored in agent_ops and shown back on / and /session; the explorer and spec reader also get a short note
+        of earlier results. GET /session/{id} resumes a session elsewhere (whoever holds the id is the session).
+No passcodes (owner's decision, 12/8): the kill switch and one daily budget gate everything that spends credits;
+        approvals stay bound to the exact file shown (artifact_hash) and are recorded with the session that made them.
+API:    POST /api/spec                 extract a typed spec from a request
+        POST /api/runs/{id}/confirm    store the human-confirmed spec (what the person changed is remembered)
+        GET  /api/runs/{id}/build      SSE: start the generator/critic loop and stream it; the service runs
                                        with CPU always on, so the run continues if the browser goes away
-        GET  /api/explore              SSE: answer a data question (passcode)
-        GET  /api/streams/{sid}?after=N  watch or resume a live run (no passcode: watching spends nothing); runs
+        GET  /api/explore              SSE: answer a data question
+        GET  /api/streams/{sid}?after=N  watch or resume a live run (free: watching spends nothing); runs
                                        execute as background tasks, never tied to a connection
-        GET  /api/live, /api/home      live streams in this process; the home page's summary of the newest results
-        GET  /api/runs, /api/runs/{id} history (filters mode/status/q, paging with before=<ts>) and one run's full
-                                       record (no passcode: replay is free), including the exact prod file an
-                                       approval would ship and its artifact_hash
+        GET  /api/live, /api/home      this session's live streams; the home page's summary of its newest results
+        GET  /api/runs, /api/runs/{id} history (filters mode/status/q, mine=1 for this session, paging with
+                                       before=<ts>) and one run's full record (replay is free), including the exact
+                                       prod file an approval would ship and its artifact_hash
         POST /api/runs/{id}/approve | /reject | /rollback
-                                       human decision (APPROVE_PASSCODE, separate from the run passcode); approve
-                                       must send the artifact_hash it was shown and promotes to prod
-        POST /api/ops/inject | /reset  fault injection into DEV source data / undo it (APPROVE_PASSCODE; billable dev
-                                       pipeline updates)
-        GET  /api/ops/status           active faults + dev pipeline status (no passcode, cached)
+                                       human decision; approve must send the artifact_hash it was shown and
+                                       promotes to prod
+        POST /api/ops/inject | /reset  fault injection into DEV source data / undo it (billable dev pipeline updates)
+        GET  /api/ops/status           active faults + dev pipeline status (cached)
         GET  /api/ops/run              SSE: an ops investigation (stream ticket, purpose "ops")
-        POST /api/ops/runs/{id}/approve | /reject   ops decision (APPROVE_PASSCODE): resolved in dev, nothing to prod
+        POST /api/ops/runs/{id}/approve | /reject   ops decision: resolved in dev, nothing to prod
+        GET  /api/session, POST /api/session/new   this session's timeline and resume link; start a new session
 Run states move only along agent.context.TRANSITIONS; a request that doesn't fit the current state gets 409.
 """
 import asyncio
@@ -38,12 +43,13 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 import config
+from agent import session_memory
 from mcp_server.server import mcp_app
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
@@ -99,42 +105,87 @@ async def mcp_auth(request: Request, call_next):
     return await call_next(request)
 
 
+# ------------------------------------------------------------------------------------------------- sessions
+SESSION_COOKIE = "lh_session"
+SESSION_MAX_AGE_S = 30 * 86400
+_NO_SESSION_PATHS = ("/mcp", "/static", "/health")
+
+
+def _set_session_cookie(resp, request: Request, sid: str) -> None:
+    resp.set_cookie(SESSION_COOKIE, sid, max_age=SESSION_MAX_AGE_S, httponly=True, samesite="lax",
+                    secure=request.url.scheme == "https", path="/")
+
+
+@app.middleware("http")
+async def web_session(request: Request, call_next):
+    """Every browser gets an anonymous session id (a random capability, like the cricket app's conversation UUIDs).
+    Nothing is stored for it until the person does something, so crawlers leave no rows."""
+    if request.scope["path"].startswith(_NO_SESSION_PATHS):
+        return await call_next(request)
+    sid = request.cookies.get(SESSION_COOKIE)
+    fresh = not session_memory.valid(sid)
+    if fresh:
+        sid = session_memory.new_id()
+    request.state.session_id = sid
+    resp = await call_next(request)
+    # a route that set the cookie itself (resume link, new session) wins over the fresh id
+    if fresh and not any(h.startswith(f"{SESSION_COOKIE}=") for h in resp.headers.getlist("set-cookie")):
+        _set_session_cookie(resp, request, sid)
+    return resp
+
+
+def _sid(request: Request) -> str | None:
+    return getattr(request.state, "session_id", None)
+
+
+def _remember(request: Request, kind: str, payload: dict | None = None, run_id: str | None = None) -> None:
+    """Record one of the person's actions in their session, off the request path (never fails the action)."""
+    task = asyncio.get_running_loop().run_in_executor(None, session_memory.record, _sid(request), kind, payload,
+                                                      run_id)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 # ------------------------------------------------------------------------------------------------- guards
-def _check_live(passcode: str | None = None) -> None:
-    """Live runs spend credits. Since 12/6 (decided by the project owner) they need no passcode: the kill switch and
-    the daily cap are the gates. Approvals keep their own passcode (_check_approver). `passcode` is ignored."""
+def _check_live() -> None:
+    """Everything that spends credits. No passcodes since 12/8 (the project owner's decision): the kill switch and
+    one daily budget are the gates. The budget counts today's runs started (spec extractions, questions and ops runs
+    write 'created', builds 'building'), prod pipeline updates (promotions and rollbacks) and fault-table changes
+    (each plant or reset starts a dev pipeline update)."""
     if config.KILL_SWITCH:
         raise HTTPException(503, "Live runs are switched off. Replay a recorded run from History.")
     from mcp_server.databricks_client import client
-    # Each spec extraction / explore writes one 'created' row and each build one 'building' row, at start.
-    n = client().scalar(f"SELECT count(*) FROM {config.AGENT_OPS}.runs "
-                        f"WHERE status IN ('created', 'building') AND ts >= current_date()") or 0
+    a = config.AGENT_OPS
+    n = client().scalar(
+        f"SELECT (SELECT count(*) FROM {a}.runs WHERE status IN ('created', 'building', 'promoting', 'rolled_back') "
+        f"AND ts >= current_date()) + (SELECT count(*) FROM {a}.injected_faults WHERE ts >= current_date())") or 0
     if int(n) >= config.MAX_LIVE_RUNS_PER_DAY:
-        raise HTTPException(429, f"Daily limit of {config.MAX_LIVE_RUNS_PER_DAY} live runs reached.")
+        raise HTTPException(429, f"Today's limit of {config.MAX_LIVE_RUNS_PER_DAY} live actions is reached. "
+                                 f"Replay a recorded run from History, or come back tomorrow.")
 
 
-def _check_approver(passcode: str | None) -> None:
-    """Approve / reject / rollback use their own secret, never the (published) run passcode."""
-    if not config.APPROVE_PASSCODE:
-        raise HTTPException(503, "Approvals are disabled on this deployment (APPROVE_PASSCODE is not set).")
-    if not hmac.compare_digest(passcode or "", config.APPROVE_PASSCODE):
-        raise HTTPException(403, "Wrong or missing approval passcode.")
+def _approver(body: "Decision", request: Request) -> str:
+    """Who decided, as recorded in governance.approvals: the name typed plus a short session label (never the whole
+    session id, which is the session's capability)."""
+    name = " ".join((body.approver or "").split())[:60] or "analyst"
+    return f"{name} (session {session_memory.short(_sid(request))})"
 
 
 _background: set[asyncio.Task] = set()  # running streams keep a strong reference until they finish
 
 # Live runs are not tied to a connection. Each run executes as a background task that appends its events to an
 # in-memory log; any number of subscribers read it (the Build page, the home page, a reloaded tab), and a dropped
-# connection resumes after the last event it showed (?after=N or Last-Event-ID). Starting a run needs a ticket
-# (passcode); watching one does not: it spends nothing, and the same events are public replay once flushed.
+# connection resumes after the last event it showed (?after=N or Last-Event-ID). Starting a run needs a one-time
+# ticket; watching one does not: it spends nothing, and the same events are public replay once flushed. The home
+# page and /api/live show only the streams of the viewer's own session.
 STREAM_KEEP_S = 1800   # finished streams stay readable this long (then the run page reads agent_ops)
 MAX_STREAMS = 50
 
 
 class LiveStream:
-    def __init__(self, mode: str, run_id: str | None = None):
+    def __init__(self, mode: str, run_id: str | None = None, session_id: str | None = None):
         self.sid = secrets.token_urlsafe(9)
-        self.mode, self.run_id = mode, run_id
+        self.mode, self.run_id, self.session_id = mode, run_id, session_id
         self.events: list[dict] = []
         self.done, self.started, self.ended = False, time.time(), None
         self.cond = asyncio.Condition()
@@ -169,10 +220,10 @@ def _prune_streams() -> None:
         _streams.pop(oldest)
 
 
-def _start_stream(mode: str, work, run_id: str | None = None) -> LiveStream:
+def _start_stream(mode: str, work, run_id: str | None = None, session_id: str | None = None) -> LiveStream:
     """Start `work(emit)` as a background task feeding a new LiveStream. A failure becomes an error event."""
     _prune_streams()
-    st = LiveStream(mode, run_id)
+    st = LiveStream(mode, run_id, session_id)
 
     async def runner():
         try:
@@ -223,8 +274,8 @@ def _subscribe(st: LiveStream, after: int = 0) -> StreamingResponse:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _sse(work, mode: str, run_id: str | None = None) -> StreamingResponse:
-    return _subscribe(_start_stream(mode, work, run_id))
+def _sse(work, mode: str, run_id: str | None = None, session_id: str | None = None) -> StreamingResponse:
+    return _subscribe(_start_stream(mode, work, run_id, session_id))
 
 
 @app.get("/api/streams/{sid}")
@@ -240,10 +291,10 @@ async def api_stream(sid: str, request: Request, after: int = 0):
 
 
 @app.get("/api/live")
-async def api_live():
-    """Streams in this process, newest first: running ones, and finished ones still in memory."""
+async def api_live(request: Request):
+    """This session's streams in this process, newest first: running ones, and finished ones still in memory."""
     _prune_streams()
-    return [v.view() for v in reversed(_streams.values())]
+    return [v.view() for v in reversed(_streams.values()) if v.session_id == _sid(request)]
 
 
 # ------------------------------------------------------------------------------------------------- pages
@@ -296,6 +347,21 @@ async def history_page(request: Request):
     return _page(request, "history.html", active="history")
 
 
+@app.get("/session", response_class=HTMLResponse)
+async def session_page(request: Request):
+    return _page(request, "session.html", active="session")
+
+
+@app.get("/session/{session_id}")
+async def resume_session(request: Request, session_id: str):
+    """The resume link: open this session in this browser (whoever holds the id is the session)."""
+    if not session_memory.valid(session_id):
+        raise HTTPException(404, "That is not a session link.")
+    resp = RedirectResponse("/session", status_code=303)
+    _set_session_cookie(resp, request, session_id)
+    return resp
+
+
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
 async def run_page(request: Request, run_id: str):
     if not RUN_ID.fullmatch(run_id):
@@ -306,27 +372,24 @@ async def run_page(request: Request, run_id: str):
 # ------------------------------------------------------------------------------------------------- API
 class SpecRequest(BaseModel):
     request: str
-    passcode: str | None = None
 
 
 class ConfirmRequest(BaseModel):
     spec: dict
-    passcode: str | None = None
 
 
 class Decision(BaseModel):
-    passcode: str | None = None
     approver: str = "analyst"
     note: str = ""
 
 
 @app.post("/api/spec")
-async def api_spec(body: SpecRequest):
-    _check_live(body.passcode)
+async def api_spec(body: SpecRequest, request: Request):
+    _check_live()
     if not body.request.strip():
         raise HTTPException(400, "Empty request")
     from agent.orchestrator import propose_spec
-    ctx, problems = await propose_spec(body.request.strip())
+    ctx, problems = await propose_spec(body.request.strip(), session_id=_sid(request))
     spec = ctx.spec.model_dump(mode="json")
     name, note = await asyncio.to_thread(_free_name, spec["output_name"])
     spec["output_name"] = name
@@ -349,7 +412,7 @@ def _free_name(name: str) -> tuple[str, str | None]:
 
 
 @app.post("/api/runs/{run_id}/discard")
-async def api_discard(run_id: str):
+async def api_discard(run_id: str, request: Request):
     """Drop an unconfirmed spec draft (a newer extraction replaced it). Only drafts; nothing else changes."""
     from agent.context import StateError, transition
     if not RUN_ID.fullmatch(run_id):
@@ -360,12 +423,13 @@ async def api_discard(run_id: str):
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "draft_discarded", {}, run_id)
     return {"status": "discarded"}
 
 
 @app.post("/api/runs/{run_id}/confirm")
-async def api_confirm(run_id: str, body: ConfirmRequest):
-    _check_live(body.passcode)
+async def api_confirm(run_id: str, body: ConfirmRequest, request: Request):
+    _check_live()
     from agent.context import StateError, transition
     from agent.promote import name_collision
     from agent.spec import RequestSpec, validate_spec
@@ -380,8 +444,12 @@ async def api_confirm(run_id: str, body: ConfirmRequest):
     if (why := await asyncio.to_thread(name_collision, spec.output_name, client())):
         raise HTTPException(400, f"output_name: {why}; choose another name")
 
+    changes: list[str] = []
+
     def set_spec(ctx):
+        before = ctx.spec.model_dump(mode="json") if ctx.spec else None
         ctx.spec = spec.model_copy(update={"verbatim_request": ctx.request})  # the request is never edited
+        changes.extend(session_memory.spec_changes(before, ctx.spec.model_dump(mode="json")))  # what the person changed
     try:
         await asyncio.to_thread(transition, run_id, {"created", "awaiting_spec_confirmation", "spec_confirmed"},
                                 "spec_confirmed", set_spec)
@@ -389,26 +457,26 @@ async def api_confirm(run_id: str, body: ConfirmRequest):
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
-    return {"ok": True}
+    _remember(request, "spec_confirmed", {"output_name": spec.output_name, "changes": changes[:20]}, run_id)
+    return {"ok": True, "changes": changes}
 
 
-# Live streams use EventSource, which can only GET and can't send headers. So the passcode never goes in a URL (it
-# would land in access logs and browser history): the page POSTs it for a one-time ticket, valid 60 s, bound to one
-# purpose ("build:<run_id>" or "explore"), and opens the stream with the ticket.
+# Live streams use EventSource, which can only GET. Starting one costs credits, so the page first POSTs for a
+# one-time ticket (valid 60 s, bound to one purpose: "build:<run_id>", "explore" or "ops"; the daily budget is
+# checked there) and opens the stream with it: a link or a crawler can't start a run by itself.
 TICKET_TTL_S = 60
 _tickets: dict[str, tuple[str, float]] = {}
 
 
 class TicketRequest(BaseModel):
     purpose: str
-    passcode: str | None = None
 
 
 @app.post("/api/stream-ticket")
 async def api_stream_ticket(body: TicketRequest):
     if not (body.purpose in ("explore", "ops") or re.fullmatch(r"build:[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}", body.purpose)):
         raise HTTPException(400, "unknown purpose")
-    _check_live(body.passcode)
+    _check_live()
     now = time.monotonic()
     for k in [k for k, (_, exp) in _tickets.items() if exp < now]:
         _tickets.pop(k, None)
@@ -424,7 +492,7 @@ def _use_ticket(ticket: str | None, purpose: str) -> None:
 
 
 @app.get("/api/runs/{run_id}/build")
-async def api_build(run_id: str, ticket: str | None = None, critic: bool = True):
+async def api_build(run_id: str, request: Request, ticket: str | None = None, critic: bool = True):
     _use_ticket(ticket, f"build:{run_id}")
     from agent.context import StateError
     from agent.orchestrator import run_build, start_build
@@ -435,19 +503,23 @@ async def api_build(run_id: str, ticket: str | None = None, critic: bool = True)
     except KeyError:
         raise HTTPException(404, "run not found")
 
+    _remember(request, "build_started", {"critic": critic, "output_name": ctx.spec.output_name if ctx.spec else None},
+              run_id)
+
     async def work(emit):
         await run_build(run_id, ctx.spec, emit=emit, use_critic=critic, ctx=ctx)
-    return _sse(work, "build", run_id)
+    return _sse(work, "build", run_id, _sid(request))
 
 
 @app.get("/api/explore")
-async def api_explore(q: str, ticket: str | None = None):
+async def api_explore(q: str, request: Request, ticket: str | None = None):
     _use_ticket(ticket, "explore")
     from agent.orchestrator import run_explore
+    sid = _sid(request)
 
     async def work(emit):
-        await run_explore(q, emit=emit)
-    return _sse(work, "explore")
+        await run_explore(q, emit=emit, session_id=sid)
+    return _sse(work, "explore", None, sid)
 
 
 # History/replay are public and must not keep the serverless warehouse awake (review item 8): responses are cached
@@ -483,9 +555,10 @@ MODES = ("build", "explore", "ops")
 
 
 @app.get("/api/runs")
-async def api_runs(limit: int = 50, before: str | None = None, mode: str | None = None, status: str | None = None,
-                   q: str | None = None):
-    """History, newest first. Filters: mode, status, q (words); `before` = the oldest ts already shown (paging)."""
+async def api_runs(request: Request, limit: int = 50, before: str | None = None, mode: str | None = None,
+                   status: str | None = None, q: str | None = None, mine: bool = False):
+    """History, newest first. Filters: mode, status, q (words), mine (this session's runs only); `before` = the
+    oldest ts already shown (paging)."""
     from agent.context import TRANSITIONS
     from agent.orchestrator import history
     limit = max(1, min(limit, 200))
@@ -495,8 +568,9 @@ async def api_runs(limit: int = 50, before: str | None = None, mode: str | None 
     if before and not re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T][\d:.]+", before):
         raise HTTPException(400, "before must be a run timestamp")
     q = (q or "").strip()[:100] or None
-    key = f"runs:{limit}:{before}:{mode}:{status}:{q}"
-    return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q))
+    session = _sid(request) if mine else None
+    key = f"runs:{limit}:{before}:{mode}:{status}:{q}:{session}"
+    return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q, session))
 
 
 @app.get("/api/runs/{run_id}")
@@ -525,6 +599,7 @@ def _run_record(run_id: str) -> dict:
     decision = db.sql(f"SELECT decision, approver, CAST(ts AS STRING) FROM {config.GOVERNANCE}.approvals_current "
                       f"WHERE run_id = :r", p, max_rows=1).rows  # trusted table (promoter-sp writes only)
     summary = json.loads(run[0][3])
+    summary.pop("session_id", None)  # public record: the session id is that session's capability
     summary["usage"] = Usage.priced(summary.get("usage"))
     return {"run_id": run_id, "mode": run[0][0], "status": run[0][1], "ts": run[0][2],
             "summary": summary, **_approval_view(db, run_id, summary),
@@ -584,10 +659,11 @@ def _slim_explore(rec: dict) -> dict:
             "answer": ans.get("answer"), "numbers": ans.get("numbers") or [], "verified": res.get("verified")}
 
 
-def _home() -> dict:
-    """What the home page shows: the newest run, the run waiting on a person, and the newest result of each kind."""
+def _home(session_id: str | None) -> dict:
+    """What the home page shows for one session: its newest run, its run waiting on a person, and its newest result
+    of each kind. A new visitor's home is empty."""
     from agent.orchestrator import history
-    runs = history(60)
+    runs = history(60, session=session_id) if session_id else []
 
     def pick(mode: str, statuses: tuple) -> dict | None:
         return next((r for r in runs if r["mode"] == mode and r["status"] in statuses), None)
@@ -608,11 +684,35 @@ HOME_FRESH_S = 30  # the home summary may lag a live run by this much; the live 
 
 
 @app.get("/api/home")
-async def api_home():
-    view = dict(await asyncio.to_thread(_cached, "home", _home, HOME_FRESH_S))
+async def api_home(request: Request):
+    sid = _sid(request)
+    view = dict(await asyncio.to_thread(_cached, f"home:{sid}", lambda: _home(sid), HOME_FRESH_S))
     _prune_streams()
-    view["live"] = next((v.view() for v in reversed(_streams.values()) if not v.done), None)
+    view["live"] = next((v.view() for v in reversed(_streams.values()) if not v.done and v.session_id == sid), None)
     return view
+
+
+# ------------------------------------------------------------------------------------------------- session
+@app.get("/api/session")
+async def api_session(request: Request):
+    """This session: its id (shown only to its holder), the resume link and its timeline, newest first."""
+    sid = _sid(request)
+    try:
+        actions = await asyncio.to_thread(_cached, f"session:{sid}", lambda: session_memory.timeline(sid))
+    except Exception as e:  # e.g. the warehouse is starting, or agent_ops.session_actions doesn't exist yet
+        log.warning("session timeline failed: %s", str(e)[:200])
+        raise HTTPException(503, "Your session's history can't be read right now. Your runs are safe; try again.")
+    return {"session_id": sid, "label": session_memory.short(sid),
+            "resume_url": f"{str(request.base_url).rstrip('/')}/session/{sid}", "actions": actions}
+
+
+@app.post("/api/session/new")
+async def api_session_new(request: Request):
+    """Start a new session in this browser (an empty home). The old one stays stored and opens with its link."""
+    sid = session_memory.new_id()
+    resp = JSONResponse({"session_id": sid, "label": session_memory.short(sid)})
+    _set_session_cookie(resp, request, sid)
+    return resp
 
 
 def _approval_view(db, run_id: str, summary: dict) -> dict:
@@ -645,82 +745,98 @@ class Approval(Decision):
     artifact_hash: str = ""
 
 
+# Decisions need no passcode (owner's decision, 12/8): anyone with the URL may decide. What stays: approve must send
+# the artifact_hash of the exact file it was shown, promote refuses names already in prod, prod updates (approve,
+# rollback) count toward the daily budget and stop with the kill switch, and every decision is recorded with the
+# session that made it.
+def _check_run_id(run_id: str) -> None:
+    if not RUN_ID.fullmatch(run_id):
+        raise HTTPException(404, "run not found")
+
+
 @app.post("/api/runs/{run_id}/approve")
-async def api_approve(run_id: str, body: Approval):
-    _check_approver(body.passcode)
+async def api_approve(run_id: str, body: Approval, request: Request):
+    _check_run_id(run_id)
+    _check_live()
     from agent import promote
     try:
-        return await asyncio.to_thread(promote.approve, run_id, body.artifact_hash, body.approver, body.note)
+        out = await asyncio.to_thread(promote.approve, run_id, body.artifact_hash, _approver(body, request), body.note)
     except PermissionError as e:  # PromotionRefused: wrong state, hash mismatch, guard, name collision
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "approved", {"approver": body.approver, "artifact_hash": body.artifact_hash[:12],
+                                    "status": (out or {}).get("status") if isinstance(out, dict) else None}, run_id)
+    return out
 
 
 @app.post("/api/runs/{run_id}/reject")
-async def api_reject(run_id: str, body: Decision):
-    _check_approver(body.passcode)
+async def api_reject(run_id: str, body: Decision, request: Request):
+    _check_run_id(run_id)
     from agent import promote
     from agent.context import StateError
     try:
-        return await asyncio.to_thread(promote.reject, run_id, body.approver, body.note)
+        out = await asyncio.to_thread(promote.reject, run_id, _approver(body, request), body.note)
     except StateError as e:
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "rejected", {"approver": body.approver}, run_id)
+    return out
 
 
 @app.post("/api/runs/{run_id}/rollback")
-async def api_rollback(run_id: str, body: Decision):
-    _check_approver(body.passcode)
+async def api_rollback(run_id: str, body: Decision, request: Request):
+    _check_run_id(run_id)
+    _check_live()
     from agent import promote
     from agent.context import StateError
     try:
-        return await asyncio.to_thread(promote.rollback, run_id)
+        out = await asyncio.to_thread(promote.rollback, run_id)
     except StateError as e:
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "rolled_back", {"approver": body.approver}, run_id)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------- ops
 class FaultRequest(BaseModel):
     fault_type: str
     seed: int = 0
-    passcode: str | None = None
 
 
 class OpsReset(BaseModel):
-    passcode: str | None = None
-
-
-def _check_ops_write(passcode: str | None) -> None:
-    """Injecting and resetting start billable dev pipeline updates: approval passcode, and the kill switch."""
-    _check_approver(passcode)
-    if config.KILL_SWITCH:
-        raise HTTPException(503, "Live runs are switched off.")
+    pass
 
 
 @app.post("/api/ops/inject")
-async def api_ops_inject(body: FaultRequest):
-    _check_ops_write(body.passcode)
+async def api_ops_inject(body: FaultRequest, request: Request):
+    """Planting a fault starts a billable dev pipeline update: the kill switch and the daily budget gate it."""
     from agent import faults
     if body.fault_type not in faults.FAULT_TYPES:
         raise HTTPException(400, f"fault_type must be one of {', '.join(faults.FAULT_TYPES)}")
+    _check_live()
     try:
-        return await asyncio.to_thread(faults.inject, body.fault_type, seed=int(body.seed))
+        out = await asyncio.to_thread(faults.inject, body.fault_type, seed=int(body.seed))
     except faults.FaultError as e:
         raise HTTPException(409, str(e))
+    _remember(request, "fault_injected", {"fault_type": body.fault_type,
+                                          "file": str((out or {}).get("file") or "").split("/")[-1]})
+    return out
 
 
 @app.post("/api/ops/reset")
-async def api_ops_reset(body: OpsReset):
-    _check_ops_write(body.passcode)
+async def api_ops_reset(body: OpsReset, request: Request):
+    _check_live()
     from agent import faults
     try:
-        return await asyncio.to_thread(faults.reset)
+        out = await asyncio.to_thread(faults.reset)
     except faults.FaultError as e:
         raise HTTPException(409, str(e))
+    _remember(request, "fault_reset", {"removed": len((out or {}).get("removed_files") or [])})
+    return out
 
 
 DEV_STATUS_TTL_S = 10
@@ -757,38 +873,44 @@ async def api_ops_status():
 
 
 @app.get("/api/ops/run")
-async def api_ops_run(ticket: str | None = None, request: str = "", critic: bool = True):
+async def api_ops_run(req: Request, ticket: str | None = None, request: str = "", critic: bool = True):
     _use_ticket(ticket, "ops")
     from agent.orchestrator import run_ops
+    sid = _sid(req)
 
     async def work(emit):
-        await run_ops(request[:2000], emit=emit, use_critic=critic)
-    return _sse(work, "ops")
+        await run_ops(request[:2000], emit=emit, use_critic=critic, session_id=sid)
+    return _sse(work, "ops", None, sid)
 
 
 @app.post("/api/ops/runs/{run_id}/approve")
-async def api_ops_approve(run_id: str, body: Approval):
-    _check_approver(body.passcode)
+async def api_ops_approve(run_id: str, body: Approval, request: Request):
+    _check_run_id(run_id)
     from agent import promote
     try:
-        return await asyncio.to_thread(promote.approve_ops, run_id, body.artifact_hash, body.approver, body.note)
+        out = await asyncio.to_thread(promote.approve_ops, run_id, body.artifact_hash, _approver(body, request),
+                                      body.note)
     except PermissionError as e:  # PromotionRefused: wrong mode/state, hash mismatch
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "approved", {"approver": body.approver, "artifact_hash": body.artifact_hash[:12]}, run_id)
+    return out
 
 
 @app.post("/api/ops/runs/{run_id}/reject")
-async def api_ops_reject(run_id: str, body: Decision):
-    _check_approver(body.passcode)
+async def api_ops_reject(run_id: str, body: Decision, request: Request):
+    _check_run_id(run_id)
     from agent import promote
     from agent.context import StateError
     try:
-        return await asyncio.to_thread(promote.reject_ops, run_id, body.approver, body.note)
+        out = await asyncio.to_thread(promote.reject_ops, run_id, _approver(body, request), body.note)
     except StateError as e:
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
+    _remember(request, "rejected", {"approver": body.approver}, run_id)
+    return out
 
 
 @app.get("/health")  # Cloud Run reserves paths ending in "z" (Pulse learned this with /healthz)

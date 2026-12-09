@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Session, Lakehouse Agent{% endblock %}
+{% block content %}
+<div class="page-head page-head-row">
+  <div class="stack-s">
+    <h1>Your session</h1>
+    <p class="lead">Everything you did in this browser, newest first, stored with the runs. The agents read your earlier results too, so a follow-up such as “the same, but for February” knows what it refers to.</p>
+  </div>
+  <span class="label">Session <span class="measured cool" id="sessionLabel"></span></span>
+</div>
+
+<div class="split">
+  <section class="panels" aria-labelledby="tl-h">
+    <div class="pad-s panel-head"><h2 id="tl-h">What you did</h2><span class="label" id="sessionCount"></span></div>
+    <div id="sessionBody"><div class="pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading your session</span></div></div>
+  </section>
+  <aside class="stack-s">
+    <section class="panel pad stack-s" aria-labelledby="resume-h">
+      <h2 id="resume-h">Continue elsewhere</h2>
+      <p>Open this link in another browser to carry on in the same session.</p>
+      <div class="field"><label for="resumeUrl">Session link</label><input id="resumeUrl" class="input measured" readonly></div>
+      <div class="row"><button type="button" class="btn" id="copyResume">Copy the link</button><span class="label" id="copyNote" role="status"></span></div>
+      <p class="label">Anyone with this link acts as you in this session. Share it only with people you trust.</p>
+    </section>
+    <section class="panel pad stack-s" aria-labelledby="new-h">
+      <h2 id="new-h">Start over</h2>
+      <p>A new session gives you an empty home page. This one stays stored and opens again with its link.</p>
+      <button type="button" class="btn" id="newSession">Start a new session</button>
+    </section>
+  </aside>
+</div>
+{% endblock %}
+{% block scripts %}<script>initSession();</script>{% endblock %}

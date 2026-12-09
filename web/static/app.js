@@ -68,25 +68,6 @@ async function postJSON(path, body) {
   return data;
 }
 
-// A passcode field with an aria-describedby help line: wrong passcode -> aria-invalid + a red help line.
-function passcodeState(inputId, message) {
-  const input = $(inputId), help = $(inputId + "-help");
-  if (!input) return;
-  if (!help.dataset.base) help.dataset.base = help.textContent;
-  if (message) {
-    input.setAttribute("aria-invalid", "true");
-    help.textContent = message;
-    help.classList.add("bad");
-    help.setAttribute("role", "alert");
-    input.focus();
-  } else {
-    input.removeAttribute("aria-invalid");
-    help.textContent = help.dataset.base;
-    help.classList.remove("bad");
-    help.removeAttribute("role");
-  }
-}
-
 function busy(btn, on, label) {
   if (!btn) return;
   if (!btn.dataset.label) btn.dataset.label = btn.textContent;
@@ -106,7 +87,7 @@ function initTry() {  // "Try" buttons fill the field above them
 // are blue; a person's rows (spec confirmed, approve, reject, rollback) are amber (.signed). A new builder round
 // starts a "Round N of 3" row (.round); failed checks and critic revisions are .warned; errors and a dropped stream
 // are .broke.
-const STAGE_WHO = { spec: "Spec reader", facts: "Code", builder: "Builder", checker: "Checker", critic: "Critic", pipeline: "Dev pipeline",
+const STAGE_WHO = { spec: "Spec reader", facts: "Code", memory: "Session", builder: "Builder", checker: "Checker", critic: "Critic", pipeline: "Dev pipeline",
   investigator: "Investigator", explorer: "Explorer", promote: "Promoter" };
 const AGENT_WHO = { SpecExtractor: "Spec reader", Builder: "Builder", OpsInvestigator: "Investigator", Explorer: "Explorer" };
 const TOOL_TEXT = { search_tables: "Searched the catalog", describe_table: "Read the table's columns", profile_table: "Profiled columns",
@@ -544,8 +525,9 @@ function initExplore() {
 function initHistory() {
   const PAGE = 25;
   const params = new URLSearchParams(location.search);
-  const state = { mode: params.get("mode") || "", status: params.get("status") || "", q: params.get("q") || "" };
+  const state = { mode: params.get("mode") || "", status: params.get("status") || "", q: params.get("q") || "", mine: params.get("mine") === "1" ? "1" : "" };
   let rows = [], more = true;
+  $("mine").checked = Boolean(state.mine);
 
   const sel = $("st");
   Object.entries(STATUS).forEach(([k, [label]]) => { const o = document.createElement("option"); o.value = k; o.textContent = label; sel.appendChild(o); });
@@ -559,17 +541,18 @@ function initHistory() {
     if (state.mode) p.set("mode", state.mode);
     if (state.status) p.set("status", state.status);
     if (state.q) p.set("q", state.q);
+    if (state.mine) p.set("mine", "1");
     if (before) p.set("before", before);
     return `/api/runs?${p}`;
   };
   const syncUrl = () => {
     const p = new URLSearchParams();
-    ["mode", "status", "q"].forEach((k) => state[k] && p.set(k, state[k]));
+    ["mode", "status", "q", "mine"].forEach((k) => state[k] && p.set(k, state[k]));
     const rp = new URLSearchParams(location.search).get("replay");
     if (rp) p.set("replay", rp);
     history.replaceState(null, "", `${location.pathname}${p.toString() ? "?" + p : ""}`);
   };
-  const filtered = () => Boolean(state.mode || state.status || state.q);
+  const filtered = () => Boolean(state.mode || state.status || state.q || state.mine);
 
   const render = () => {
     const panel = $("runsPanel");
@@ -609,13 +592,14 @@ function initHistory() {
   const setFilter = (k, v) => { state[k] = v; paint(); syncUrl(); load(false); };
   segs.forEach((b) => b.addEventListener("click", () => setFilter("mode", b.dataset.mode)));
   sel.addEventListener("change", () => setFilter("status", sel.value));
+  $("mine").addEventListener("change", () => setFilter("mine", $("mine").checked ? "1" : ""));
   let t = null;
   $("hq").addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => setFilter("q", $("hq").value.trim()), 350); });
   $("filters").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(t); setFilter("q", $("hq").value.trim()); });
   $("runsPanel").addEventListener("click", (e) => {
     if (e.target.closest("[data-older]")) load(true);
     else if (e.target.closest("[data-retry]")) load(false);
-    else if (e.target.closest("[data-clear]")) { state.mode = state.status = state.q = ""; sel.value = ""; $("hq").value = ""; paint(); syncUrl(); load(false); }
+    else if (e.target.closest("[data-clear]")) { state.mode = state.status = state.q = state.mine = ""; sel.value = ""; $("hq").value = ""; $("mine").checked = false; paint(); syncUrl(); load(false); }
     else if (e.target.closest("[data-replay]")) replay(e.target.closest("[data-replay]").dataset.replay);
   });
 
@@ -743,9 +727,9 @@ function initRun(runId) {
       </aside></div>`;
   }
 
-  const approvalFields = (signLabel) => `
-    <div class="field person-field"><label for="ap">Approval passcode</label><input id="ap" class="input" type="password" name="approval_passcode" autocomplete="off" aria-describedby="ap-help"><span id="ap-help" class="help">Approvals use their own passcode, not the run passcode.</span></div>
-    ${signLabel ? `<div class="field person-field"><label for="nm">${signLabel}</label><input id="nm" class="input" name="approver" value="analyst" autocomplete="name"></div>` : ""}`;
+  // No passcode (owner's decision, 12/8): the name typed and this browser's session are recorded with the decision.
+  const approvalFields = (signLabel) =>
+    signLabel ? `<div class="field person-field"><label for="nm">${signLabel}</label><input id="nm" class="input" name="approver" value="analyst" autocomplete="name"><span class="help">Recorded with the decision, along with this browser's session.</span></div>` : "";
 
   function decisionHtml(s, res, rowsDev) {
     const st = d.status, promo = res.promotion || {};
@@ -782,19 +766,17 @@ function initRun(runId) {
       const btn = e.target.closest("[data-act]");
       if (!btn) return;
       const act = btn.dataset.act;
-      passcodeState("ap", null);
       box.querySelectorAll("[data-act]").forEach((b) => (b.disabled = true));
       const out = box.querySelector("[data-out]");
       out.innerHTML = act === "approve" ? `<span class="chip cool">Promoting through the prod pipeline, 1 to 3 minutes</span>` : act === "rollback" ? `<span class="chip cool">Rolling back, 1 to 3 minutes</span>` : "";
       const base = d.mode === "ops" ? `/api/ops/runs/${runId}` : `/api/runs/${runId}`;
       try {
-        await postJSON(`${base}/${act}`, { passcode: $("ap").value, approver: $("nm") ? $("nm").value : "analyst", artifact_hash: d.artifact_hash || "" });
+        await postJSON(`${base}/${act}`, { approver: $("nm") ? $("nm").value : "analyst", artifact_hash: d.artifact_hash || "" });
         announce(act === "approve" ? "Approved" : act === "reject" ? "Rejected" : "Rolled back");
         await load();
       } catch (err) {
-        if (err.status === 403) passcodeState("ap", act === "rollback" ? "That passcode didn't match. Nothing was rolled back." : d.mode === "ops" ? "That passcode didn't match. Nothing was recorded." : "That passcode didn't match. Nothing was promoted.");
-        else out.innerHTML = `<p class="note bad" role="alert">${esc(err.message)}</p>`;
-        if (err.status === 403) out.innerHTML = "";
+        const nothing = act === "rollback" ? "Nothing was rolled back." : d.mode === "ops" || act === "reject" ? "Nothing was recorded." : "Nothing was promoted.";
+        out.innerHTML = `<p class="note bad" role="alert">${esc(err.message)} ${nothing}</p>`;
         box.querySelectorAll("[data-act]").forEach((b) => (b.disabled = false));
       }
     });
@@ -931,16 +913,14 @@ function initOps() {
     document.querySelectorAll(".choice").forEach((c) => c.classList.toggle("on", c.querySelector("input").checked))));
 
   const write = async (btn, path, body, busyText, okText) => {
-    passcodeState("opsPasscode", null);
     busy(btn, true, busyText);
     $("opsOut").innerHTML = "";
     try {
-      const out = await postJSON(path, { ...body, passcode: $("opsPasscode").value });
+      const out = await postJSON(path, body);
       $("opsOut").innerHTML = `<p class="note" role="status">${esc(okText(out))}</p>`;
       announce(okText(out));
     } catch (e) {
-      if (e.status === 403) passcodeState("opsPasscode", "That passcode didn't match. Nothing was planted or reset.");
-      else $("opsOut").innerHTML = `<p class="note bad" role="alert">${esc(e.message)}</p>`;
+      $("opsOut").innerHTML = `<p class="note bad" role="alert">${esc(e.message)} Nothing was planted or reset.</p>`;
     }
     busy(btn, false);
     loadHealth();
@@ -988,6 +968,58 @@ function initOps() {
     }
   });
   loadHealth();
+}
+
+// --------------------------------------------------------------------------------------------- Session
+// What this browser's session did, newest first (agent_ops.session_actions), each with its run's current status. The
+// resume link opens the same session in another browser; "Start a new session" gives this browser an empty one.
+const ACTION_TEXT = {
+  spec_requested: (p) => ["You asked for a table", p.request],
+  spec_confirmed: (p) => [`You confirmed the spec${p.output_name ? ` for ${p.output_name}` : ""}`,
+    (p.changes || []).length ? `You changed: ${p.changes.join("; ")}` : "Confirmed as the agent read it, no changes."],
+  draft_discarded: () => ["You replaced a draft spec with a new one", ""],
+  build_started: (p) => [`You started the build${p.critic === false ? " without the critic" : ""}`, p.output_name || ""],
+  explore_asked: (p) => ["You asked a question", p.request],
+  ops_started: (p) => ["You started an ops investigation", p.request],
+  approved: (p) => [`You approved${p.approver ? ` as ${p.approver}` : ""}`, p.artifact_hash ? `Fingerprint ${p.artifact_hash}…` : ""],
+  rejected: (p) => [`You rejected${p.approver ? ` as ${p.approver}` : ""}`, ""],
+  rolled_back: () => ["You rolled back the promotion", ""],
+  fault_injected: (p) => [`You planted ${(p.fault_type || "a fault").replace(/_/g, " ")} in dev`, p.file || ""],
+  fault_reset: (p) => ["You reset the dev data", p.removed != null ? `${p.removed} planted file(s) removed` : ""],
+};
+
+function sessionRow(a) {
+  const [what, detail] = (ACTION_TEXT[a.kind] || (() => [String(a.kind || "").replace(/_/g, " "), ""]))(a.payload || {});
+  const run = a.run_id ? `<span class="row"><a href="/runs/${esc(a.run_id)}">${esc(MODE_LABEL[a.mode] || "Run")} ${esc(a.run_id.slice(-6))}</a>${a.status ? statusChip(a.status) : ""}</span>` : "";
+  return `<li class="signed"><span class="when measured cool" title="${esc(a.ts)} UTC">${esc(day(a.ts))}</span><div class="what">` +
+    `<span class="who person">You</span><span class="text">${esc(what)}</span>${detail ? `<span class="detail">${esc(cut(detail, 400))}</span>` : ""}${run}</div></li>`;
+}
+
+function initSession() {
+  const load = async () => {
+    $("sessionBody").innerHTML = skeleton(4, "Loading your session");
+    let d;
+    try { d = await getJSON("/api/session"); }
+    catch (e) { $("sessionBody").innerHTML = errorBox("Couldn’t load your session", "The server didn’t send it. Nothing changed."); return; }
+    $("sessionLabel").textContent = d.label;
+    $("resumeUrl").value = d.resume_url;
+    const acts = d.actions || [];
+    $("sessionCount").textContent = acts.length ? `${acts.length} step${acts.length === 1 ? "" : "s"}` : "";
+    $("sessionBody").innerHTML = acts.length
+      ? `<div class="pad"><ol class="trail">${acts.map(sessionRow).join("")}</ol></div>`
+      : `<div class="pad stack-s"><p>Nothing yet in this session.</p><p>Build a table, ask a question or run an ops drill. Each step you take lands here, and the agents use your earlier results for follow-ups such as “the same, but for February”.</p><div class="row"><a class="btn primary" href="/build">Start a build</a><a class="btn" href="/explore">Ask a question</a></div></div>`;
+  };
+  $("sessionBody").addEventListener("click", (e) => { if (e.target.closest("[data-retry]")) load(); });
+  $("copyResume").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("resumeUrl").value); $("copyNote").textContent = "Copied."; }
+    catch (e) { $("resumeUrl").select(); $("copyNote").textContent = "Select the link and copy it."; }
+  });
+  $("newSession").addEventListener("click", async () => {
+    busy($("newSession"), true, "Starting…");
+    try { await postJSON("/api/session/new", {}); announce("New session started"); location.href = "/"; }
+    catch (e) { busy($("newSession"), false); $("copyNote").textContent = e.message; }
+  });
+  load();
 }
 
 // --------------------------------------------------------------------------------------------- Home

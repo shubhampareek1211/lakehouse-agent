@@ -121,13 +121,29 @@ def test_reject_only_from_awaiting_approval(prod):
         promote.rollback(other.run_id)
 
 
-def test_approval_endpoints_use_their_own_passcode(monkeypatch):
+def test_decisions_need_no_passcode_but_prod_updates_keep_the_budget(monkeypatch, _session_memory_offline):
     from fastapi.testclient import TestClient
     import app as app_mod
+    rid = "build_1206_190248_04802d"
     c = TestClient(app_mod.app)
-    monkeypatch.setattr(config, "APPROVE_PASSCODE", "")
-    assert c.post("/api/runs/x/approve", json={"passcode": "p"}).status_code == 503
-    monkeypatch.setattr(config, "APPROVE_PASSCODE", "right")
-    monkeypatch.setattr(config, "RUN_PASSCODE", "runpass")
-    assert c.post("/api/runs/x/approve", json={"passcode": "runpass"}).status_code == 403
-    assert c.post("/api/runs/x/rollback", json={"passcode": "wrong"}).status_code == 403
+    c.cookies.set("lh_session", "s_" + "b" * 22)
+    assert c.post("/api/runs/x/approve", json={}).status_code == 404            # malformed id: no Databricks call
+    budget = []
+
+    def gate():
+        budget.append(1)
+        raise app_mod.HTTPException(429, "limit")
+    monkeypatch.setattr(app_mod, "_check_live", gate)
+    monkeypatch.setattr(promote, "approve", lambda *a, **k: pytest.fail("must not promote over budget"))
+    monkeypatch.setattr(promote, "rollback", lambda *a, **k: pytest.fail("must not roll back over budget"))
+    assert c.post(f"/api/runs/{rid}/approve", json={"artifact_hash": "h"}).status_code == 429
+    assert c.post(f"/api/runs/{rid}/rollback", json={}).status_code == 429
+    seen = []
+    monkeypatch.setattr(promote, "reject", lambda run_id, approver, note="": seen.append(approver) or {"status": "rejected"})
+    assert c.post(f"/api/runs/{rid}/reject", json={}).status_code == 200   # rejecting changes nothing in prod: no gate
+    assert budget == [1, 1] and seen == ["analyst (session bbbbbbbb)"]
+    monkeypatch.setattr(app_mod, "_check_live", lambda: None)
+    monkeypatch.setattr(promote, "approve", lambda run_id, h, approver, note="": {"status": "promoted", "by": approver})
+    assert c.post(f"/api/runs/{rid}/approve", json={"artifact_hash": "abc", "approver": "Lee"}).json()["by"] \
+        == "Lee (session bbbbbbbb)"
+    assert [k for _, k, _, _ in _session_memory_offline] == ["rejected", "approved"]

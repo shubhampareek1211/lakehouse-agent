@@ -81,3 +81,16 @@ def _table_facts_offline(monkeypatch):
     table_facts._memo.clear()
     yield
     table_facts._memo.clear()
+
+
+@pytest.fixture(autouse=True)
+def _session_memory_offline(monkeypatch):
+    """Session-memory writes go to this list, never to agent_ops. Tests that check them ask for this fixture."""
+    from agent import session_memory
+    recorded: list[tuple] = []
+
+    def record(session_id, kind, payload=None, run_id=None):
+        if session_memory.remembers(session_id):
+            recorded.append((session_id, kind, payload or {}, run_id))
+    monkeypatch.setattr(session_memory, "record", record)
+    return recorded

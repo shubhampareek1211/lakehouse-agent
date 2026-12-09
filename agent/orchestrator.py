@@ -15,7 +15,7 @@ import asyncio
 import json
 
 import config
-from agent import builder, critic, ops, table_facts
+from agent import builder, critic, ops, session_memory, table_facts
 from agent.artifacts import CheckResult
 from agent.checker import fast, ops_checks, slow
 from agent.context import TRANSITIONS, Emit, RunContext, StateError, artifact_hash, transition
@@ -24,11 +24,37 @@ from agent.spec import RequestSpec
 from mcp_server.databricks_client import client
 
 
-async def propose_spec(request: str, emit: Emit = None) -> tuple[RunContext, list[str]]:
+_session_writes: set = set()  # strong references to in-flight session-memory writes
+
+
+async def _started(ctx: RunContext, kind: str) -> None:
+    """Record in the person's session that they started this run (no-op without a web session). In the background:
+    the run doesn't wait for the insert, and session_memory.record never raises."""
+    if not session_memory.remembers(ctx.session_id):
+        return
+    task = asyncio.create_task(asyncio.to_thread(session_memory.record, ctx.session_id, kind,
+                                                 {"request": ctx.request[:1000]}, ctx.run_id))
+    _session_writes.add(task)
+    task.add_done_callback(_session_writes.discard)
+
+
+async def _remember(ctx: RunContext) -> None:
+    """Give the run its session's note (explorer and spec reader only; agent/session_memory.py)."""
+    ctx.memory = await asyncio.to_thread(session_memory.context_for, ctx.session_id, ctx.run_id)
+    if ctx.memory:
+        n = sum(line.startswith("- ") for line in ctx.memory.splitlines())
+        await ctx.event("stage", {"stage": "memory", "text": f"Remembering {n} earlier result{'s' if n != 1 else ''} "
+                                                             f"from this session"})
+
+
+async def propose_spec(request: str, emit: Emit = None,
+                       session_id: str | None = None) -> tuple[RunContext, list[str]]:
     """Step 1 of a build: extract a typed spec for the human to confirm or edit."""
-    ctx = RunContext.new("build", request, emit=emit)
+    ctx = RunContext.new("build", request, emit=emit, session_id=session_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    await _started(ctx, "spec_requested")
     try:
+        await _remember(ctx)
         with span("propose_spec", "CHAIN", {"request": request}) as s:
             ctx.trace_id = getattr(s, "trace_id", None)
             spec, problems = await builder.extract_spec(ctx)
@@ -206,10 +232,12 @@ async def _fail(ctx: RunContext, e: BaseException) -> None:
         pass
 
 
-async def run_explore(question: str, emit: Emit = None) -> RunContext:
-    ctx = RunContext.new("explore", question, emit=emit)
+async def run_explore(question: str, emit: Emit = None, session_id: str | None = None) -> RunContext:
+    ctx = RunContext.new("explore", question, emit=emit, session_id=session_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    await _started(ctx, "explore_asked")
     try:
+        await _remember(ctx)
         with span("run_explore", "CHAIN", {"question": question}) as root:
             ctx.trace_id = getattr(root, "trace_id", None)
             ctx.round = 1
@@ -254,14 +282,17 @@ def _verify_answer(ans: builder.Answer, question: str = "") -> tuple[bool, str]:
 
 # ------------------------------------------------------------------------------------------------- ops
 async def run_ops(request: str | None = None, emit: Emit = None, use_critic: bool = True,
-                  run_slow_tier: bool = True) -> RunContext:
+                  run_slow_tier: bool = True, session_id: str | None = None) -> RunContext:
     """Investigate the dev pipeline, name the fault with evidence, fix it in dev, and wait for a human.
 
     Same loop shape and limits as a build. Ends in awaiting_approval, escalated or failed; ctx.result["diagnosis"]
     holds the latest diagnosis in every case (contract in PLAN_M3.md). Without the slow tier the patch is guarded
     and reviewed but not applied, and the result says so (verified_in_dev: false)."""
-    ctx = RunContext.new("ops", (request or "").strip()[:2000] or ops.DEFAULT_REQUEST, emit=emit)
+    # no session memory for ops: the investigator works from the data as it is now, not from earlier runs
+    ctx = RunContext.new("ops", (request or "").strip()[:2000] or ops.DEFAULT_REQUEST, emit=emit,
+                         session_id=session_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
+    await _started(ctx, "ops_started")
     try:
         await ctx.event("run", {"run_id": ctx.run_id, "mode": "ops"})
         ctx.set_status("investigating")
@@ -385,9 +416,9 @@ def load_summary(run_id: str) -> dict:
 
 
 def history(limit: int = 50, before: str | None = None, mode: str | None = None, status: str | None = None,
-            q: str | None = None) -> list[dict]:
+            q: str | None = None, session: str | None = None) -> list[dict]:
     """Newest runs first. `before` (a ts from an earlier page) pages back; mode/status/q filter (q: words in the
-    request or result, case-insensitive). Values are bound as parameters."""
+    request or result, case-insensitive); `session` keeps one web session's runs. Values are bound as parameters."""
     from agent.llm import Usage
     where, params = [], {}
     if before:
@@ -404,6 +435,9 @@ def history(limit: int = 50, before: str | None = None, mode: str | None = None,
     if q and q.strip():
         where.append("lower(payload) LIKE :q")
         params["q"] = f"%{q.strip().lower()[:100]}%"
+    if session:
+        where.append("get_json_object(payload, '$.session_id') = :session")
+        params["session"] = session
     cond = f"WHERE {' AND '.join(where)} " if where else ""
     rows = client().sql(f"SELECT run_id, mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
                         f"{cond}ORDER BY ts DESC LIMIT {int(limit)}", params or None, max_rows=limit).rows

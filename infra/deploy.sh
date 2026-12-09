@@ -16,8 +16,8 @@
 #   --max-instances 1   run locks, the dev-pipeline lock and stream tickets live in process memory
 #   --timeout 3600      a build streams over SSE for up to ~15 min; promotions wait on pipeline updates
 #   --min-instances 0   scale to zero between demos (cost); first request after idle is a cold start
-#   --allow-unauthenticated   the app has its own gates: RUN_PASSCODE (live runs), APPROVE_PASSCODE (decisions),
-#                             MCP_TOKEN (/mcp); replay of recorded runs is public on purpose
+#   --allow-unauthenticated   the app has its own gates: the daily budget and kill switch (live actions, no
+#                             passcodes since 12/8) and MCP_TOKEN (/mcp); replay of recorded runs is public on purpose
 # Continuous deploy (cloudbuild.yaml via infra/cd.sh) only swaps the image; the config set here persists.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -96,7 +96,7 @@ secrets_arg() {  # KEY=secret-id:latest for every secret that exists with a vers
     elif in_list "$key" "${REQUIRED_SECRET_KEYS[@]}"; then
       die "secret $sid has no enabled version: run infra/secrets.sh"
     else
-      log "NOTE: $sid not set: the feature it gates stays off (e.g. approvals without APPROVE_PASSCODE)"
+      log "NOTE: $sid not set: the feature it gates stays off (e.g. promotion without PROMOTER_CLIENT_SECRET)"
     fi
   done
   printf '%s' "$out"

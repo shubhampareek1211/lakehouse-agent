@@ -1,4 +1,5 @@
-"""Ops routes in app.py: passcodes on inject/reset/decisions, the one-time "ops" stream ticket, status, the page."""
+"""Ops routes in app.py: inject/reset/decisions without passcodes (daily budget + kill switch), the one-time "ops"
+stream ticket, status, the page, and what each action leaves in the session's memory."""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -7,40 +8,56 @@ import config
 from agent import faults, promote
 
 RID = "ops_1206_190248_04802d"
+SID = "s_" + "a" * 22
+REAL_CHECK_LIVE = app_mod._check_live
 
 
 @pytest.fixture
 def c(monkeypatch):
-    monkeypatch.setattr(config, "APPROVE_PASSCODE", "approve-pw")
     monkeypatch.setattr(config, "KILL_SWITCH", False)
-    monkeypatch.setattr(app_mod, "_check_live", lambda passcode: None)
+    monkeypatch.setattr(app_mod, "_check_live", lambda: None)
     app_mod._tickets.clear()
     app_mod._cache.clear()
     app_mod._dev_status.clear()
-    return TestClient(app_mod.app)
+    client = TestClient(app_mod.app)
+    client.cookies.set("lh_session", SID)
+    return client
 
 
-def test_inject_and_reset_need_the_approval_passcode(c, monkeypatch):
+def test_inject_and_reset_need_no_passcode_and_are_remembered(c, monkeypatch, _session_memory_offline):
     calls = []
-    monkeypatch.setattr(faults, "inject", lambda t, seed=0: calls.append(("inject", t, seed)) or {"fault_type": t})
-    monkeypatch.setattr(faults, "reset", lambda: calls.append(("reset",)) or {"removed_files": []})
-    assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 403
-    assert c.post("/api/ops/inject", json={"fault_type": "null_spike", "passcode": "run-pw"}).status_code == 403
-    assert c.post("/api/ops/reset", json={}).status_code == 403
-    assert calls == []
-    r = c.post("/api/ops/inject", json={"fault_type": "null_spike", "seed": 4, "passcode": "approve-pw"})
+    monkeypatch.setattr(faults, "inject", lambda t, seed=0: calls.append(("inject", t, seed))
+                        or {"fault_type": t, "file": "/Volumes/x/fault_1.parquet"})
+    monkeypatch.setattr(faults, "reset", lambda: calls.append(("reset",)) or {"removed_files": ["a", "b"]})
+    r = c.post("/api/ops/inject", json={"fault_type": "null_spike", "seed": 4})
     assert r.status_code == 200 and calls == [("inject", "null_spike", 4)]
-    assert c.post("/api/ops/inject", json={"fault_type": "rm_rf", "passcode": "approve-pw"}).status_code == 400
-    assert c.post("/api/ops/reset", json={"passcode": "approve-pw"}).status_code == 200 and calls[-1] == ("reset",)
+    assert c.post("/api/ops/inject", json={"fault_type": "rm_rf"}).status_code == 400
+    assert c.post("/api/ops/reset", json={}).status_code == 200 and calls[-1] == ("reset",)
+    assert [(k, p) for _, k, p, _ in _session_memory_offline] == [
+        ("fault_injected", {"fault_type": "null_spike", "file": "fault_1.parquet"}), ("fault_reset", {"removed": 2})]
+
+
+def test_inject_and_reset_count_toward_the_daily_budget(c, monkeypatch):
+    def over():
+        raise app_mod.HTTPException(429, "limit")
+    monkeypatch.setattr(app_mod, "_check_live", over)
+    monkeypatch.setattr(faults, "inject", lambda t, seed=0: pytest.fail("must not plant over budget"))
+    monkeypatch.setattr(faults, "reset", lambda: pytest.fail("must not reset over budget"))
+    assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 429
+    assert c.post("/api/ops/reset", json={}).status_code == 429
 
 
 def test_inject_is_off_with_the_kill_switch_and_busy_pipeline_is_409(c, monkeypatch):
     def busy(t, seed=0):
         raise faults.FaultError("the dev pipeline is busy")
     monkeypatch.setattr(faults, "inject", busy)
-    assert c.post("/api/ops/inject", json={"fault_type": "null_spike", "passcode": "approve-pw"}).status_code == 409
+    assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 409
+    import mcp_server.databricks_client as dbc
+    from types import SimpleNamespace
+    monkeypatch.setattr(app_mod, "_check_live", REAL_CHECK_LIVE)
+    monkeypatch.setattr(dbc, "client", lambda *a: SimpleNamespace(scalar=lambda *a, **k: 0))
     monkeypatch.setattr(config, "KILL_SWITCH", True)
-    assert c.post("/api/ops/inject", json={"fault_type": "null_spike", "passcode": "approve-pw"}).status_code == 503
+    assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 503
 
 
 def test_status_lists_active_faults_and_the_dev_pipeline(c, monkeypatch):
@@ -63,29 +80,33 @@ def test_status_survives_a_warehouse_error(c, monkeypatch):
 def test_ops_stream_needs_an_ops_ticket_once(c, monkeypatch):
     seen = []
 
-    async def fake_run_ops(request, emit=None, use_critic=True, run_slow_tier=True):
-        seen.append((request, use_critic))
+    async def fake_run_ops(request, emit=None, use_critic=True, run_slow_tier=True, session_id=None):
+        seen.append((request, use_critic, session_id))
         await emit({"type": "run", "run_id": RID})
     import agent.orchestrator as orch
     monkeypatch.setattr(orch, "run_ops", fake_run_ops)
     assert c.get("/api/ops/run").status_code == 403                                   # no ticket
-    t = c.post("/api/stream-ticket", json={"purpose": "explore", "passcode": "pw"}).json()["ticket"]
+    t = c.post("/api/stream-ticket", json={"purpose": "explore"}).json()["ticket"]
     assert c.get(f"/api/ops/run?ticket={t}").status_code == 403                       # explore ticket
-    t = c.post("/api/stream-ticket", json={"purpose": "ops", "passcode": "pw"}).json()["ticket"]
+    t = c.post("/api/stream-ticket", json={"purpose": "ops"}).json()["ticket"]
     r = c.get(f"/api/ops/run?ticket={t}&critic=false&request=zones%20look%20odd")
-    assert r.status_code == 200 and RID in r.text and seen == [("zones look odd", False)]
+    assert r.status_code == 200 and RID in r.text and seen == [("zones look odd", False, SID)]   # the run is ours
     assert c.get(f"/api/ops/run?ticket={t}").status_code == 403                       # single use
 
 
-def test_ops_decisions_use_the_approval_passcode_and_map_refusals(c, monkeypatch):
+def test_ops_decisions_need_no_passcode_record_the_session_and_map_refusals(c, monkeypatch, _session_memory_offline):
     def refuse(*a, **k):
         raise promote.PromotionRefused("hash mismatch")
+    approvers = []
     monkeypatch.setattr(promote, "approve_ops", refuse)
-    monkeypatch.setattr(promote, "reject_ops", lambda run_id, approver, note="": {"status": "rejected"})
-    assert c.post(f"/api/ops/runs/{RID}/approve", json={"artifact_hash": "h"}).status_code == 403
-    assert c.post(f"/api/ops/runs/{RID}/approve", json={"artifact_hash": "h", "passcode": "approve-pw"}).status_code == 409
-    r = c.post(f"/api/ops/runs/{RID}/reject", json={"passcode": "approve-pw"})
+    monkeypatch.setattr(promote, "reject_ops", lambda run_id, approver, note="": approvers.append(approver)
+                        or {"status": "rejected"})
+    assert c.post(f"/api/ops/runs/{RID}/approve", json={"artifact_hash": "h"}).status_code == 409
+    r = c.post(f"/api/ops/runs/{RID}/reject", json={"approver": "  Dana   K "})
     assert r.status_code == 200 and r.json()["status"] == "rejected"
+    assert approvers == ["Dana K (session aaaaaaaa)"]          # the name plus a short session label, never the id
+    assert [(k, rid) for _, k, _, rid in _session_memory_offline] == [("rejected", RID)]   # a refusal isn't recorded
+    assert c.post("/api/ops/runs/not-a-run/approve", json={}).status_code == 404
 
 
 def test_ops_page_offers_every_fault_type(c):
