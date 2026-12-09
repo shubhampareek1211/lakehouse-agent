@@ -147,18 +147,36 @@ def _remember(request: Request, kind: str, payload: dict | None = None, run_id: 
 
 
 # ------------------------------------------------------------------------------------------------- guards
+MAX_REQUEST_CHARS = 2000  # a build request, question or ops report (each one goes into every model turn)
+
+
+def _check_kill_switch() -> None:
+    if config.KILL_SWITCH:
+        raise HTTPException(503, "Live runs are switched off. Replay a recorded run from History.")
+
+
+def _check_request(text: str) -> str:
+    text = (text or "").strip()
+    if not text:
+        raise HTTPException(400, "Empty request")
+    if len(text) > MAX_REQUEST_CHARS:
+        raise HTTPException(400, f"Please keep it under {MAX_REQUEST_CHARS:,} characters (this one has {len(text):,}).")
+    return text
+
+
 def _check_live() -> None:
     """Everything that spends credits. No passcodes since 12/8 (the project owner's decision): the kill switch and
     one daily budget are the gates. The budget counts today's runs started (spec extractions, questions and ops runs
     write 'created', builds 'building'), prod pipeline updates (promotions and rollbacks) and fault-table changes
-    (each plant or reset starts a dev pipeline update)."""
-    if config.KILL_SWITCH:
-        raise HTTPException(503, "Live runs are switched off. Replay a recorded run from History.")
+    (each plant or reset starts a dev pipeline update; faults.reset writes a row even when nothing was planted).
+    Eval runs (session 'eval') don't use up the public budget."""
+    _check_kill_switch()
     from mcp_server.databricks_client import client
     a = config.AGENT_OPS
     n = client().scalar(
         f"SELECT (SELECT count(*) FROM {a}.runs WHERE status IN ('created', 'building', 'promoting', 'rolled_back') "
-        f"AND ts >= current_date()) + (SELECT count(*) FROM {a}.injected_faults WHERE ts >= current_date())") or 0
+        f"AND ts >= current_date() AND coalesce(get_json_object(payload, '$.session_id'), '') <> 'eval') "
+        f"+ (SELECT count(*) FROM {a}.injected_faults WHERE ts >= current_date())") or 0
     if int(n) >= config.MAX_LIVE_RUNS_PER_DAY:
         raise HTTPException(429, f"Today's limit of {config.MAX_LIVE_RUNS_PER_DAY} live actions is reached. "
                                  f"Replay a recorded run from History, or come back tomorrow.")
@@ -311,9 +329,14 @@ def _static_version() -> str:
 STATIC_V = _static_version()
 
 
+def _critic_label() -> str:
+    from agent.critic import label  # the configured critic's display name (not a hard-coded one)
+    return label(config.CRITIC_MODEL)
+
+
 def _page(request: Request, name: str, **ctx) -> HTMLResponse:
     resp = templates.TemplateResponse(request, name, {"samples": SAMPLES, "try": TRY, "catalog": config.CATALOG, "token_budget": config.TOKEN_BUDGET,
-                                                      "static_v": STATIC_V, **ctx})
+                                                      "static_v": STATIC_V, "critic_label": _critic_label(), **ctx})
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 
@@ -385,11 +408,10 @@ class Decision(BaseModel):
 
 @app.post("/api/spec")
 async def api_spec(body: SpecRequest, request: Request):
+    text = _check_request(body.request)
     _check_live()
-    if not body.request.strip():
-        raise HTTPException(400, "Empty request")
     from agent.orchestrator import propose_spec
-    ctx, problems = await propose_spec(body.request.strip(), session_id=_sid(request))
+    ctx, problems = await propose_spec(text, session_id=_sid(request))
     spec = ctx.spec.model_dump(mode="json")
     name, note = await asyncio.to_thread(_free_name, spec["output_name"])
     spec["output_name"] = name
@@ -513,6 +535,7 @@ async def api_build(run_id: str, request: Request, ticket: str | None = None, cr
 
 @app.get("/api/explore")
 async def api_explore(q: str, request: Request, ticket: str | None = None):
+    q = _check_request(q)
     _use_ticket(ticket, "explore")
     from agent.orchestrator import run_explore
     sid = _sid(request)
@@ -746,9 +769,10 @@ class Approval(Decision):
 
 
 # Decisions need no passcode (owner's decision, 12/8): anyone with the URL may decide. What stays: approve must send
-# the artifact_hash of the exact file it was shown, promote refuses names already in prod, prod updates (approve,
-# rollback) count toward the daily budget and stop with the kill switch, and every decision is recorded with the
-# session that made it.
+# the artifact_hash of the exact file it was shown (a guard against approving a stale page; the hash is public, so
+# it is not access control), promote refuses names already in prod, approve counts toward the daily budget, approve
+# and rollback stop with the kill switch (rollback ignores the budget, so a bad promotion can always be undone), and
+# every decision is recorded with the session that made it.
 def _check_run_id(run_id: str) -> None:
     if not RUN_ID.fullmatch(run_id):
         raise HTTPException(404, "run not found")
@@ -788,7 +812,7 @@ async def api_reject(run_id: str, body: Decision, request: Request):
 @app.post("/api/runs/{run_id}/rollback")
 async def api_rollback(run_id: str, body: Decision, request: Request):
     _check_run_id(run_id)
-    _check_live()
+    _check_kill_switch()  # not the budget: undoing a bad promotion must work after the day's limit is reached
     from agent import promote
     from agent.context import StateError
     try:
@@ -874,6 +898,7 @@ async def api_ops_status():
 
 @app.get("/api/ops/run")
 async def api_ops_run(req: Request, ticket: str | None = None, request: str = "", critic: bool = True):
+    request = _check_request(request) if request.strip() else ""
     _use_ticket(ticket, "ops")
     from agent.orchestrator import run_ops
     sid = _sid(req)

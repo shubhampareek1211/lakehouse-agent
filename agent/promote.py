@@ -181,6 +181,8 @@ def _promote(ctx: RunContext, art, text: str, approved_hash: str) -> dict:
 def reject(run_id: str, approver: str, note: str = "") -> dict:
     with run_lock(run_id):
         ctx = RunContext.load(run_id)
+        if ctx.mode != "build":  # an ops run must go through reject_ops, which also undoes its dev patch
+            raise StateError(run_id, f"{ctx.mode} run", "rejected through the build endpoint; use the ops decision")
         if ctx.status == "rejected":
             return {"status": "rejected", "already_decided": True}
         if ctx.status != "awaiting_approval":

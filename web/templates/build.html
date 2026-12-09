@@ -17,7 +17,7 @@
       <h2 id="req-h">Describe the table</h2>
       <div class="field">
         <label for="req">What should the table hold?</label>
-        <textarea id="req" class="input" name="request" rows="4">{{ samples.build }}</textarea>
+        <textarea id="req" class="input" name="request" rows="4" maxlength="2000">{{ samples.build }}</textarea>
       </div>
       <div class="try"><span>Try</span>
         {% for label, text in try.build %}<button type="button" class="btn text" data-try="req" data-text="{{ text }}">{{ label }}</button>{% endfor %}
@@ -68,7 +68,7 @@
       <div class="pad-s"><dl class="facts">
         <dt class="cool">Builder</dt><dd>Gemini writes the SQL, docs and expectations.</dd>
         <dt class="cool">Checker</dt><dd>Code runs every check on the warehouse, then on the dev pipeline.</dd>
-        <dt class="cool">Critic</dt><dd>A second model (Gemini 3.1 Pro) reads the result against your spec.</dd>
+        <dt class="cool">Critic</dt><dd>A second model ({{ critic_label }}) reads the result against your spec.</dd>
         <dt class="person">You</dt><dd>Confirm the spec, then approve or reject the promotion.</dd>
       </dl></div>
     </section>

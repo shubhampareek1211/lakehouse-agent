@@ -205,3 +205,15 @@ def test_active_faults_and_reset(agent):
 def test_reset_without_refresh_starts_no_update(agent):
     out = faults.reset(start_refresh=False)
     assert "update_id" not in out and not agent.updates and out["removed_files"] == []
+
+
+def test_a_reset_with_nothing_planted_still_counts_toward_the_daily_budget(agent):
+    out = faults.reset()                              # nothing planted, but a billable full refresh starts
+    assert out["update_id"] and out["faults_closed"] == []
+    assert [(r["status"], r["fault_type"]) for r in agent.rows] == [("reset", "none")]   # a row the budget counts
+    assert faults.active_faults() == []               # and never an active fault
+
+
+def test_a_reset_that_starts_no_refresh_writes_no_marker(agent):
+    faults.reset(start_refresh=False)
+    assert agent.rows == []

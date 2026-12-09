@@ -9,7 +9,7 @@
   <div class="stack">
     <section class="panel pad stack-s" aria-labelledby="q-h">
       <h2 id="q-h" class="sr">Your question</h2>
-      <div class="field"><label for="q">Question</label><textarea id="q" class="input" name="question" rows="3">{{ samples.explore }}</textarea></div>
+      <div class="field"><label for="q">Question</label><textarea id="q" class="input" name="question" rows="3" maxlength="2000">{{ samples.explore }}</textarea></div>
       <div class="try"><span>Try</span>
         {% for label, text in try.explore %}<button type="button" class="btn text" data-try="q" data-text="{{ text }}">{{ label }}</button>{% endfor %}
       </div>

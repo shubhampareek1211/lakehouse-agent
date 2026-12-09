@@ -240,6 +240,13 @@ def reset(*, start_refresh: bool = True, wait: bool = False) -> dict:
             out["update_id"], why = _start_update(db, full_refresh=True)
             if why:
                 out["update_note"] = f"full refresh not started: {why}"
+            elif not closed:
+                # nothing was planted, but a billable full refresh started: leave a row (never 'active') so the
+                # app's daily budget counts it like any other reset
+                now = datetime.now(timezone.utc).isoformat()
+                db.ops_insert("injected_faults", [{"fault_id": f"reset_{uuid.uuid4().hex[:12]}", "ts": now,
+                                                   "fault_type": "none", "file": "", "status": "reset",
+                                                   "payload": {"reset_ts": now, "note": "reset with no fault planted"}}])
     finally:
         lock.release()
     if wait and out.get("update_id"):

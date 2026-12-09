@@ -1239,6 +1239,8 @@ function initHome() {
       return;
     }
     $("hub").dataset.state = "full";
+    // A session with nothing yet gets the welcome panel: what the agent does, who it's for, three tasks to try.
+    $("welcome").classList.toggle("hidden", Boolean(view.latest || view.build || view.ops || view.explore || view.live));
     renderCards();
     if (view.live && !view.live.done && !liveRun) startLive(view.live); else { renderNode(); renderChecks(false); }
   }

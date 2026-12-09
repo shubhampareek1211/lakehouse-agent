@@ -121,7 +121,7 @@ def test_reject_only_from_awaiting_approval(prod):
         promote.rollback(other.run_id)
 
 
-def test_decisions_need_no_passcode_but_prod_updates_keep_the_budget(monkeypatch, _session_memory_offline):
+def test_decisions_need_no_passcode_and_approve_keeps_the_budget(monkeypatch, _session_memory_offline):
     from fastapi.testclient import TestClient
     import app as app_mod
     rid = "build_1206_190248_04802d"
@@ -135,13 +135,12 @@ def test_decisions_need_no_passcode_but_prod_updates_keep_the_budget(monkeypatch
         raise app_mod.HTTPException(429, "limit")
     monkeypatch.setattr(app_mod, "_check_live", gate)
     monkeypatch.setattr(promote, "approve", lambda *a, **k: pytest.fail("must not promote over budget"))
-    monkeypatch.setattr(promote, "rollback", lambda *a, **k: pytest.fail("must not roll back over budget"))
     assert c.post(f"/api/runs/{rid}/approve", json={"artifact_hash": "h"}).status_code == 429
-    assert c.post(f"/api/runs/{rid}/rollback", json={}).status_code == 429
+    # (rollback deliberately ignores the budget: tests/test_demo_hardening.py)
     seen = []
     monkeypatch.setattr(promote, "reject", lambda run_id, approver, note="": seen.append(approver) or {"status": "rejected"})
     assert c.post(f"/api/runs/{rid}/reject", json={}).status_code == 200   # rejecting changes nothing in prod: no gate
-    assert budget == [1, 1] and seen == ["analyst (session bbbbbbbb)"]
+    assert budget == [1] and seen == ["analyst (session bbbbbbbb)"]
     monkeypatch.setattr(app_mod, "_check_live", lambda: None)
     monkeypatch.setattr(promote, "approve", lambda run_id, h, approver, note="": {"status": "promoted", "by": approver})
     assert c.post(f"/api/runs/{rid}/approve", json={"artifact_hash": "abc", "approver": "Lee"}).json()["by"] \

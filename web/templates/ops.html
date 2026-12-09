@@ -32,7 +32,7 @@
     <div class="pad stack-s">
       <h2 id="inv-h">Investigate</h2>
       <p>The agent reads the event log, expectations and profiles, names the fault with evidence, patches dev <span class="measured">silver/trips.sql</span> and shows the symptom is gone. Then you sign off on the run page.</p>
-      <div class="field"><label for="opsReq">What are you seeing?</label><textarea id="opsReq" class="input" name="symptom" rows="2">{{ ops_request }}</textarea></div>
+      <div class="field"><label for="opsReq">What are you seeing?</label><textarea id="opsReq" class="input" name="symptom" rows="2" maxlength="2000">{{ ops_request }}</textarea></div>
       <div class="row">
         <label class="check"><input type="checkbox" id="critic" checked><span>Ask the critic for a second read</span></label>
         <button type="button" class="btn primary" id="investigateBtn">Investigate</button>
