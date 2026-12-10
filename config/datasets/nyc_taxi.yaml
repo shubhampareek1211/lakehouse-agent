@@ -1,0 +1,55 @@
+# NYC TLC yellow-taxi trips: the lakehouse this project was built on.
+# Written by a person; the agents read it (agent/datasets.py). '{catalog}' stands for this deployment's catalog.
+# The wording of `prefer` and `notes` is the agents' data paragraph, word for word: changing it changes every prompt.
+id: nyc_taxi
+title: NYC TLC yellow-taxi
+description: >-
+  NYC Taxi & Limousine Commission yellow-taxi trip records, January to June 2024, loaded raw -> bronze -> silver by
+  Lakeflow pipelines, with the taxi zone lookup. One row per trip in silver.
+
+sources:
+  - "{catalog}.raw"
+  - "{catalog}.bronze"
+  - "{catalog}.silver"
+  - "{catalog}.gold"
+
+prefer:
+  - table: "{catalog}.silver.trips"
+    about: "cleaned NYC yellow-taxi trips, Jan-Jun 2024 files, one row per trip; it still contains a few stray pickup dates outside 2024 H1"
+  - table: "{catalog}.raw.taxi_zones"
+    about: "zone lookup"
+
+notes: "Gold tables are small aggregates. Airports are pickup_zone 'JFK Airport', 'LaGuardia Airport', 'Newark Airport'."
+
+examples:
+  requests:
+    - id: airport_pickups_daily
+      label: Airport pickups by day
+      request: >-
+        Create a daily table of airport pickups (JFK, LGA, EWR) for Jan to Jun 2024 with trip count, median fare, and
+        average tip percentage. Keep trips with null passenger_count. Exclude fares <= 0. Use snake_case column names.
+    - id: trips_by_borough_month
+      label: Trips by borough and month
+      request: >-
+        Create a monthly table by pickup borough for January to June 2024 with the number of trips, total fare
+        revenue, average fare per mile, and the share of trips paid by credit card.
+    - id: demand_by_hour
+      label: Demand by hour
+      request: >-
+        Create a table hourly_demand_by_borough of taxi demand by hour of day and pickup borough for January to June
+        2024, with the trip count and the average trip distance.
+  questions:
+    - id: negative_fares_march
+      label: Negative fares in March
+      question: How many trips in March 2024 had a negative fare, and what share of all March trips is that?
+    - id: busiest_borough_february
+      label: Busiest borough in February
+      question: Which pickup borough had the most trips in February 2024, and how many?
+    - id: card_share_q1
+      label: Card share in Q1
+      question: What share of trips in January to March 2024 were paid by credit card?
+
+# Ops drills run on the original hand-built taxi dev pipeline: its contract (columns, keys, the zone lookup, the exact
+# checks) is agent/ops_contract.py TAXI.
+ops:
+  builtin: nyc_taxi

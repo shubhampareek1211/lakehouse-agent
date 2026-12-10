@@ -369,3 +369,7 @@ aside .measured, .node .measured, dl.facts dd .measured { overflow-wrap: anywher
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+/* Header dataset picker (base.html): compact, next to the nav */
+.meta { align-items: center; }
+.meta .input { width: auto; min-height: 0; padding: 4px 8px; font-size: var(--text-sm); }

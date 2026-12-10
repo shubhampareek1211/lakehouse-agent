@@ -71,7 +71,8 @@ def evidence_problem(evidence_sql: str) -> str | None:
     except sqlglot.errors.SqlglotError as e:
         return f"evidence SQL does not parse: {str(e)[:120]}"
     if not any(is_prod_table(t) for t in tree.find_all(exp.Table)):
-        return "evidence SQL reads no prod table (raw/bronze/silver/gold), so it cannot support the answer"
+        return "evidence SQL reads no governed table (raw/bronze/silver/gold or a dataset's sources), so it cannot " \
+               "support the answer"
     return None
 
 

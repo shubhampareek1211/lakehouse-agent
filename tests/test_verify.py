@@ -33,7 +33,7 @@ def test_precision_follows_how_the_number_was_written():
 
 
 def test_evidence_must_read_a_prod_table():
-    assert "reads no prod table" in evidence_problem("SELECT 58464 AS negative_trips, 1.63 AS pct")
+    assert "reads no governed table" in evidence_problem("SELECT 58464 AS negative_trips, 1.63 AS pct")
     assert evidence_problem(f"SELECT count_if(fare_amount < 0) FROM {C}.silver.trips") is None
     assert "guard" in evidence_problem(f"SELECT ai_gen('x') FROM {C}.silver.trips")
     assert evidence_problem("") == "no evidence SQL"

@@ -32,6 +32,8 @@ SANDBOX = f"{CATALOG}.sandbox"
 AGENT_OPS = f"{CATALOG}.agent_ops"
 GOVERNANCE = f"{CATALOG}.governance"  # approvals: promoter-sp writes, agent-sp can only read
 PROD_SCHEMAS = ("raw", "bronze", "silver", "gold")
+# Datasets the agents can work on: config/datasets/<id>.yaml (agent/datasets.py). Runs without one use this.
+DEFAULT_DATASET = _opt("DEFAULT_DATASET", "nyc_taxi")
 DEV_PIPELINE_ID = _opt("DEV_PIPELINE_ID")
 PROD_PIPELINE_ID = _opt("PROD_PIPELINE_ID")
 WORKSPACE_ROOT = "/Workspace/Shared/lakehouse-agent"

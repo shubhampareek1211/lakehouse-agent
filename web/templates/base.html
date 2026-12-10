@@ -13,17 +13,21 @@
     <div class="top-l">
       <a class="brand" href="/" aria-label="Lakehouse Agent, home">Lakehouse Agent</a>
       <nav class="nav" aria-label="Main">
-        {% for key, href, label in [("home", "/", "Home"), ("build", "/build", "Build"), ("explore", "/explore", "Explore"), ("ops", "/ops", "Ops"), ("history", "/history", "History"), ("session", "/session", "Session")] %}
+        {% for key, href, label in [("home", "/", "Home"), ("build", "/build", "Build"), ("explore", "/explore", "Explore"), ("ops", "/ops", "Ops"), ("history", "/history", "History"), ("session", "/session", "Session"), ("datasets", "/datasets", "Data")] %}
         <a href="{{ href }}"{% if active == key %} aria-current="page"{% endif %}>{{ label }}</a>
         {% endfor %}
       </nav>
     </div>
-    <dl class="meta"><dt>Catalog</dt><dd class="measured cool" id="catalog">{{ catalog }}</dd></dl>
+    <div class="meta"><label class="label" for="datasetPick">Dataset</label>
+      <select id="datasetPick" class="input" data-current="{{ dataset.id }}">
+        {% for d in datasets %}<option value="{{ d.id }}"{% if d.id == dataset.id %} selected{% endif %}>{{ d.title }}</option>{% endfor %}
+      </select></div>
   </div></header>
   <main class="wrap">{% block content %}{% endblock %}</main>
   <footer><div class="wrap"><span>NYC TLC yellow-taxi lakehouse on Azure Databricks.</span><span>Nothing reaches prod until a person signs.</span></div></footer>
   <p class="sr" id="announce" aria-live="polite"></p>
   <script src="/static/app.js?v={{ static_v }}"></script>
+  <script>initDatasetPicker();</script>
   {% block scripts %}{% endblock %}
 </body>
 </html>

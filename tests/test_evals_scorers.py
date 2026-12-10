@@ -138,6 +138,12 @@ def test_fault_identified_compares_category_and_reports_the_column():
     o = S.fault_identified({"category": "bad_join_key", "affected_column": "x"}, "null_spike", "pickup_location_id")
     assert not o.passed and o.metadata["column_correct"] is False
     assert not S.fault_identified(None, "null_spike", None).passed
+    # a contract dataset's task lists the other spellings itself (raw name, the drifted name)
+    o = S.fault_identified({"category": "schema_drift", "affected_column": "totalPrice_v2"}, "schema_drift",
+                           "totalprice", ["totalPrice", "totalPrice_v2"])
+    assert o.passed and o.metadata["column_correct"] is True
+    assert S.fault_identified({"category": "schema_drift", "affected_column": "quantity"}, "schema_drift",
+                              "totalprice", ["totalPrice"]).metadata["column_correct"] is False
 
 
 def test_ops_fix_green_needs_approval_state_and_all_checks():

@@ -26,13 +26,13 @@ def c(monkeypatch):
 
 def test_inject_and_reset_need_no_passcode_and_are_remembered(c, monkeypatch, _session_memory_offline):
     calls = []
-    monkeypatch.setattr(faults, "inject", lambda t, seed=0: calls.append(("inject", t, seed))
+    monkeypatch.setattr(faults, "inject", lambda t, seed=0, dataset_id=None: calls.append(("inject", t, seed, dataset_id))
                         or {"fault_type": t, "file": "/Volumes/x/fault_1.parquet"})
-    monkeypatch.setattr(faults, "reset", lambda: calls.append(("reset",)) or {"removed_files": ["a", "b"]})
+    monkeypatch.setattr(faults, "reset", lambda dataset_id=None: calls.append(("reset", dataset_id)) or {"removed_files": ["a", "b"]})
     r = c.post("/api/ops/inject", json={"fault_type": "null_spike", "seed": 4})
-    assert r.status_code == 200 and calls == [("inject", "null_spike", 4)]
+    assert r.status_code == 200 and calls == [("inject", "null_spike", 4, "nyc_taxi")]
     assert c.post("/api/ops/inject", json={"fault_type": "rm_rf"}).status_code == 400
-    assert c.post("/api/ops/reset", json={}).status_code == 200 and calls[-1] == ("reset",)
+    assert c.post("/api/ops/reset", json={}).status_code == 200 and calls[-1] == ("reset", "nyc_taxi")
     assert [(k, p) for _, k, p, _ in _session_memory_offline] == [
         ("fault_injected", {"fault_type": "null_spike", "file": "fault_1.parquet"}), ("fault_reset", {"removed": 2})]
 
@@ -41,14 +41,14 @@ def test_inject_and_reset_count_toward_the_daily_budget(c, monkeypatch):
     def over():
         raise app_mod.HTTPException(429, "limit")
     monkeypatch.setattr(app_mod, "_check_live", over)
-    monkeypatch.setattr(faults, "inject", lambda t, seed=0: pytest.fail("must not plant over budget"))
-    monkeypatch.setattr(faults, "reset", lambda: pytest.fail("must not reset over budget"))
+    monkeypatch.setattr(faults, "inject", lambda *a, **k: pytest.fail("must not plant over budget"))
+    monkeypatch.setattr(faults, "reset", lambda *a, **k: pytest.fail("must not reset over budget"))
     assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 429
     assert c.post("/api/ops/reset", json={}).status_code == 429
 
 
 def test_inject_is_off_with_the_kill_switch_and_busy_pipeline_is_409(c, monkeypatch):
-    def busy(t, seed=0):
+    def busy(t, seed=0, dataset_id=None):
         raise faults.FaultError("the dev pipeline is busy")
     monkeypatch.setattr(faults, "inject", busy)
     assert c.post("/api/ops/inject", json={"fault_type": "null_spike"}).status_code == 409
@@ -61,7 +61,7 @@ def test_inject_is_off_with_the_kill_switch_and_busy_pipeline_is_409(c, monkeypa
 
 
 def test_status_lists_active_faults_and_the_dev_pipeline(c, monkeypatch):
-    monkeypatch.setattr(faults, "active_faults", lambda: [{"fault_type": "null_spike", "file": "/x/fault_1.parquet"}])
+    monkeypatch.setattr(faults, "active_faults", lambda ds="nyc_taxi": [{"fault_type": "null_spike", "file": "/x/fault_1.parquet"}])
     monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda which="dev": {"state": "IDLE", "updates": []})
     s = c.get("/api/ops/status").json()
     assert s["faults"][0]["fault_type"] == "null_spike" and s["dev"]["state"] == "IDLE"
@@ -69,7 +69,7 @@ def test_status_lists_active_faults_and_the_dev_pipeline(c, monkeypatch):
 
 
 def test_status_survives_a_warehouse_error(c, monkeypatch):
-    def broken():
+    def broken(ds="nyc_taxi"):
         raise RuntimeError("warehouse down")
     monkeypatch.setattr(faults, "active_faults", broken)
     monkeypatch.setattr(app_mod, "_dev_pipeline_status", lambda which="dev": {"error": "x"})
@@ -80,8 +80,9 @@ def test_status_survives_a_warehouse_error(c, monkeypatch):
 def test_ops_stream_needs_an_ops_ticket_once(c, monkeypatch):
     seen = []
 
-    async def fake_run_ops(request, emit=None, use_critic=True, run_slow_tier=True, session_id=None):
+    async def fake_run_ops(request, emit=None, use_critic=True, run_slow_tier=True, session_id=None, dataset_id=None):
         seen.append((request, use_critic, session_id))
+        assert dataset_id == "nyc_taxi"
         await emit({"type": "run", "run_id": RID})
     import agent.orchestrator as orch
     monkeypatch.setattr(orch, "run_ops", fake_run_ops)

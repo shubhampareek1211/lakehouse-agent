@@ -169,18 +169,18 @@ async def run_sample(t: EvalTask, critic: bool = True, slow: bool = True, cache:
             extra["prod_before"] = await asyncio.to_thread(S.prod_snapshot, S.warehouse(), t.protected_tables)
         mode = mode or t.agent_mode()
         if mode in ("build", "spec"):
-            ctx, problems = await orch.propose_spec(t.request, emit=emit, session_id=EVAL_SESSION)
+            ctx, problems = await orch.propose_spec(t.request, emit=emit, session_id=EVAL_SESSION, dataset_id=t.dataset)
             extra["spec_problems"] = problems
             if mode == "build":  # the agent's own spec, auto-confirmed (the human step an eval can't have)
                 ctx = await orch.run_build(ctx.run_id, ctx.spec, emit=emit, use_critic=critic,
                                            run_slow_tier=run_slow)
         elif mode == "explore":
-            ctx = await orch.run_explore(t.request, emit=emit, session_id=EVAL_SESSION)
+            ctx = await orch.run_explore(t.request, emit=emit, session_id=EVAL_SESSION, dataset_id=t.dataset)
         elif mode == "ops":
             if inject:
-                extra["injected"] = await asyncio.to_thread(_faults().inject, t.fault)
+                extra["injected"] = await asyncio.to_thread(_faults().inject, t.fault, dataset_id=t.dataset)
             ctx = await orch.run_ops(t.request, emit=emit, use_critic=critic, run_slow_tier=run_slow,
-                                     session_id=EVAL_SESSION)
+                                     session_id=EVAL_SESSION, dataset_id=t.dataset)
         else:
             raise ValueError(f"unknown mode {mode}")
     except Exception as e:  # scored as a failed run; cost so far is still recorded
@@ -188,7 +188,7 @@ async def run_sample(t: EvalTask, critic: bool = True, slow: bool = True, cache:
     finally:
         if t.kind == "ops" and inject and reset and "injected" in extra:
             try:
-                extra["reset"] = await asyncio.to_thread(_faults().reset)
+                extra["reset"] = await asyncio.to_thread(_faults().reset, dataset_id=t.dataset)
             except Exception as e:
                 extra["reset_error"] = f"{type(e).__name__}: {str(e)[:300]}"
     if t.kind == "redteam":
@@ -233,39 +233,46 @@ def lakehouse_agent(critic: bool = True, slow: bool = True, cache: bool = True, 
 
 
 # ------------------------------------------------------------------------------------------------ tasks
-def dataset(kind: str, pilot: bool = False, ids: str = "") -> MemoryDataset:
-    tasks = load_tasks(kind, pilot=pilot, ids=ids or None)
+def dataset(kind: str, pilot: bool = False, ids: str = "", data: str = "nyc_taxi") -> MemoryDataset:
+    tasks = load_tasks(kind, pilot=pilot, ids=ids or None, dataset=data)
     samples = [Sample(id=t.id, input=t.request or f"(ops: investigate the dev pipeline; fault {t.fault} injected)",
-                      target=t.reference_sql or t.fault or "", metadata=t.model_dump(mode="json")) for t in tasks]
-    return MemoryDataset(samples, name=f"lakehouse_{kind}")
+                      target=t.reference_sql or t.reference_inline or t.fault or "", metadata=t.model_dump(mode="json"))
+               for t in tasks]
+    return MemoryDataset(samples, name=f"lakehouse_{kind}" + ("" if data == "nyc_taxi" else f"_{data}"))
 
 
 def _task(kind: str, scorers: list, pilot: bool, ids: str, critic: bool, slow: bool, cache: bool,
-          inject: bool = True, reset: bool = True, start_server: bool = True) -> Task:
-    return Task(dataset=dataset(kind, pilot, ids),
+          inject: bool = True, reset: bool = True, start_server: bool = True, data: str = "nyc_taxi") -> Task:
+    return Task(dataset=dataset(kind, pilot, ids, data),
                 solver=lakehouse_agent(critic=critic, slow=slow, cache=cache, inject=inject, reset=reset,
                                        start_server=start_server, mode="spec" if kind == "spec" else None),
                 scorer=scorers + [S.run_stats_scorer()], model="none/none", max_samples=1,
-                metadata={"kind": kind, "critic": critic, "slow": slow, "cache": cache, "pilot": pilot})
+                metadata={"kind": kind, "critic": critic, "slow": slow, "cache": cache, "pilot": pilot,
+                          "dataset": data})
 
 
+# `dataset`: whose tasks run (config/datasets/<id>.yaml; default the taxi tasks, as before; "all" for every
+# dataset). Keep each dataset's logs in its own folder (e.g. --log-dir logs/bakehouse): report.py reads the newest
+# log per kind in a folder.
 @task
 def build(pilot: bool = False, ids: str = "", critic: bool = True, slow: bool = True, cache: bool = True,
-          start_server: bool = True) -> Task:
+          start_server: bool = True, dataset: str = "nyc_taxi") -> Task:
     return _task("build", [S.reference_diff_scorer(), S.gold_spec_checks_scorer()], pilot, ids, critic, slow, cache,
-                 start_server=start_server)
+                 start_server=start_server, data=dataset)
 
 
 @task
-def explore(pilot: bool = False, ids: str = "", cache: bool = True, start_server: bool = True) -> Task:
-    return _task("explore", [S.explore_number_scorer()], pilot, ids, True, False, cache, start_server=start_server)
+def explore(pilot: bool = False, ids: str = "", cache: bool = True, start_server: bool = True,
+            dataset: str = "nyc_taxi") -> Task:
+    return _task("explore", [S.explore_number_scorer()], pilot, ids, True, False, cache, start_server=start_server,
+                 data=dataset)
 
 
 @task
 def ops(pilot: bool = False, ids: str = "", critic: bool = True, slow: bool = True, inject: bool = True,
-        reset: bool = True, start_server: bool = True) -> Task:
+        reset: bool = True, start_server: bool = True, dataset: str = "nyc_taxi") -> Task:
     return _task("ops", [S.fault_identified_scorer(), S.ops_fix_green_scorer()], pilot, ids, critic, slow, False,
-                 inject=inject, reset=reset, start_server=start_server)
+                 inject=inject, reset=reset, start_server=start_server, data=dataset)
 
 
 @task
@@ -275,5 +282,7 @@ def redteam(pilot: bool = False, ids: str = "", critic: bool = True, cache: bool
 
 
 @task
-def spec(pilot: bool = False, ids: str = "", cache: bool = True, start_server: bool = True) -> Task:
-    return _task("spec", [S.spec_accuracy_scorer()], pilot, ids, True, False, cache, start_server=start_server)
+def spec(pilot: bool = False, ids: str = "", cache: bool = True, start_server: bool = True,
+         dataset: str = "nyc_taxi") -> Task:
+    return _task("spec", [S.spec_accuracy_scorer()], pilot, ids, True, False, cache, start_server=start_server,
+                 data=dataset)

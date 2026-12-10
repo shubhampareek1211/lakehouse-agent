@@ -37,7 +37,7 @@ class FakeOrchestrator:
         for ev in self.events:
             await emit(ev)
 
-    async def propose_spec(self, request, emit=None, session_id=None):
+    async def propose_spec(self, request, emit=None, session_id=None, dataset_id=None):
         self.calls.append(("propose_spec", request))
         self.sessions.append(session_id)
         self.env_seen.append(os.environ.get("LAKEHOUSE_EVAL_CACHE"))
@@ -52,13 +52,14 @@ class FakeOrchestrator:
                              select_sql="SELECT * FROM src")
         return FakeCtx("build", t.request, "awaiting_approval", {"output_name": spec.output_name}, spec, art)
 
-    async def run_explore(self, question, emit=None, session_id=None):
+    async def run_explore(self, question, emit=None, session_id=None, dataset_id=None):
         self.calls.append(("run_explore", question))
         self.sessions.append(session_id)
         await self._emit_all(emit)
         return FakeCtx("explore", question, "answered", {"answer": {"answer": "none"}, "verified": True})
 
-    async def run_ops(self, request=None, emit=None, use_critic=True, run_slow_tier=True, session_id=None):
+    async def run_ops(self, request=None, emit=None, use_critic=True, run_slow_tier=True, session_id=None,
+                      dataset_id=None):
         self.calls.append(("run_ops", request, use_critic, run_slow_tier))
         self.sessions.append(session_id)
         self.env_seen.append(os.environ.get("LAKEHOUSE_EVAL_CACHE"))
@@ -75,11 +76,12 @@ class FakeFaults:
     def __init__(self):
         self.log = []
 
-    def inject(self, fault_type, *, seed=0):
+    def inject(self, fault_type, *, seed=0, dataset_id=None):
         self.log.append(("inject", fault_type))
+        assert dataset_id == "nyc_taxi"
         return {"fault_type": fault_type, "file": "fault_x.parquet"}
 
-    def reset(self):
+    def reset(self, dataset_id=None):
         self.log.append(("reset",))
         return {"removed": 1}
 

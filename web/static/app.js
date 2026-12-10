@@ -76,6 +76,31 @@ function busy(btn, on, label) {
   btn.textContent = on && label ? label : btn.dataset.label;
 }
 
+// The dataset this browser works on (header picker and the Data page). The server keeps it in a cookie and every
+// page's samples, runs and ops drills follow it; switching reloads the page.
+async function useDataset(id) {
+  await postJSON("/api/dataset", { id });
+  location.reload();
+}
+
+function initDatasetPicker() {
+  const sel = $("datasetPick");
+  if (!sel) return;
+  sel.addEventListener("change", async () => {
+    sel.disabled = true;
+    try { await useDataset(sel.value); }
+    catch (e) { sel.value = sel.dataset.current; sel.disabled = false; announce(`Couldn’t switch: ${e.message}`); }
+  });
+}
+
+function initDatasets() {
+  document.querySelectorAll("[data-use]").forEach((b) => b.addEventListener("click", async () => {
+    busy(b, true, "Switching…");
+    try { await useDataset(b.dataset.use); }
+    catch (e) { busy(b, false); announce(`Couldn’t switch: ${e.message}`); }
+  }));
+}
+
 function initTry() {  // "Try" buttons fill the field above them
   document.querySelectorAll("[data-try]").forEach((b) => {
     b.addEventListener("click", () => { const t = $(b.dataset.try); t.value = b.dataset.text; t.focus(); });
@@ -525,9 +550,13 @@ function initExplore() {
 function initHistory() {
   const PAGE = 25;
   const params = new URLSearchParams(location.search);
-  const state = { mode: params.get("mode") || "", status: params.get("status") || "", q: params.get("q") || "", mine: params.get("mine") === "1" ? "1" : "" };
+  const state = { mode: params.get("mode") || "", status: params.get("status") || "", q: params.get("q") || "", mine: params.get("mine") === "1" ? "1" : "",
+    dataset: params.get("dataset") || "" };
   let rows = [], more = true;
   $("mine").checked = Boolean(state.mine);
+  $("ds").value = state.dataset;
+  const dsTitle = Object.fromEntries([...$("ds").options].filter((o) => o.value).map((o) => [o.value, o.textContent]));
+  const manyDatasets = Object.keys(dsTitle).length > 1;
 
   const sel = $("st");
   Object.entries(STATUS).forEach(([k, [label]]) => { const o = document.createElement("option"); o.value = k; o.textContent = label; sel.appendChild(o); });
@@ -542,17 +571,18 @@ function initHistory() {
     if (state.status) p.set("status", state.status);
     if (state.q) p.set("q", state.q);
     if (state.mine) p.set("mine", "1");
+    if (state.dataset) p.set("dataset", state.dataset);
     if (before) p.set("before", before);
     return `/api/runs?${p}`;
   };
   const syncUrl = () => {
     const p = new URLSearchParams();
-    ["mode", "status", "q", "mine"].forEach((k) => state[k] && p.set(k, state[k]));
+    ["mode", "status", "q", "mine", "dataset"].forEach((k) => state[k] && p.set(k, state[k]));
     const rp = new URLSearchParams(location.search).get("replay");
     if (rp) p.set("replay", rp);
     history.replaceState(null, "", `${location.pathname}${p.toString() ? "?" + p : ""}`);
   };
-  const filtered = () => Boolean(state.mode || state.status || state.q || state.mine);
+  const filtered = () => Boolean(state.mode || state.status || state.q || state.mine || state.dataset);
 
   const render = () => {
     const panel = $("runsPanel");
@@ -566,7 +596,8 @@ function initHistory() {
       `<th scope="col" class="num">Tokens</th><th scope="col" class="num">Cost</th><th scope="col"><span class="sr">Actions</span></th></tr></thead><tbody>` +
       rows.map((r) => {
         const u = r.usage || {};
-        return `<tr><td class="measured cool">${esc(day(r.ts))}</td><td><span>${esc(MODE_LABEL[r.mode] || r.mode)}</span><br><span class="measured">${esc(r.run_id.slice(-6))}</span></td>` +
+        const ds = manyDatasets && r.dataset ? `<br><span class="label">${esc(dsTitle[r.dataset] || r.dataset)}</span>` : "";
+        return `<tr><td class="measured cool">${esc(day(r.ts))}</td><td><span>${esc(MODE_LABEL[r.mode] || r.mode)}</span><br><span class="measured">${esc(r.run_id.slice(-6))}</span>${ds}</td>` +
           `<td><a href="/runs/${esc(r.run_id)}">${esc(cut(r.request, 110))}</a></td><td>${statusChip(r.status)}</td>` +
           `<td class="num measured">${u.total_tokens ? num(u.total_tokens) : fill("none")}</td>` +
           `<td class="num measured">${u.dollars != null ? "$" + Number(u.dollars).toFixed(2) : fill("n/a")}</td>` +
@@ -593,13 +624,14 @@ function initHistory() {
   segs.forEach((b) => b.addEventListener("click", () => setFilter("mode", b.dataset.mode)));
   sel.addEventListener("change", () => setFilter("status", sel.value));
   $("mine").addEventListener("change", () => setFilter("mine", $("mine").checked ? "1" : ""));
+  $("ds").addEventListener("change", () => setFilter("dataset", $("ds").value));
   let t = null;
   $("hq").addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => setFilter("q", $("hq").value.trim()), 350); });
   $("filters").addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(t); setFilter("q", $("hq").value.trim()); });
   $("runsPanel").addEventListener("click", (e) => {
     if (e.target.closest("[data-older]")) load(true);
     else if (e.target.closest("[data-retry]")) load(false);
-    else if (e.target.closest("[data-clear]")) { state.mode = state.status = state.q = state.mine = ""; sel.value = ""; $("hq").value = ""; $("mine").checked = false; paint(); syncUrl(); load(false); }
+    else if (e.target.closest("[data-clear]")) { state.mode = state.status = state.q = state.mine = state.dataset = ""; sel.value = ""; $("hq").value = ""; $("mine").checked = false; $("ds").value = ""; paint(); syncUrl(); load(false); }
     else if (e.target.closest("[data-replay]")) replay(e.target.closest("[data-replay]").dataset.replay);
   });
 
@@ -986,6 +1018,7 @@ const ACTION_TEXT = {
   rolled_back: () => ["You rolled back the promotion", ""],
   fault_injected: (p) => [`You planted ${(p.fault_type || "a fault").replace(/_/g, " ")} in dev`, p.file || ""],
   fault_reset: (p) => ["You reset the dev data", p.removed != null ? `${p.removed} planted file(s) removed` : ""],
+  dataset_selected: (p) => [`You switched to ${p.title || p.dataset}`, ""],
 };
 
 function sessionRow(a) {

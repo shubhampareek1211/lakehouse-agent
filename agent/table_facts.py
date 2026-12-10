@@ -6,8 +6,9 @@ tool call costs a full Gemini turn that re-sends the whole conversation, so turn
 Code now measures each table once (describe + a profile of every column), keeps the text for FACTS_TTL_S, and the
 agents get it in their prompt as TABLE FACTS.
 
-  FACTS_TABLES            the tables DATA_FACTS tells every agent to prefer (spec reader and explorer get these)
-  build_tables(spec)      a build's tables: the spec's source tables, then FACTS_TABLES (at most MAX_TABLES)
+  FACTS_TABLES            the default dataset's preferred tables (its config's `prefer`; agent/datasets.py). Runs
+                          use datasets.facts_tables(ctx.dataset_id)
+  build_tables(spec, ds)  a build's tables: the spec's source tables, then the dataset's (at most MAX_TABLES)
   section(tables)         (text, measured, missing) for those tables; blocking; never raises
   for_run(ctx, tables)    the text, from async code, with a timeline event ("" only if nothing could be measured
                           and nothing was asked for)
@@ -23,9 +24,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import config
+from agent import datasets
 
 C = config.CATALOG
-FACTS_TABLES = (f"{C}.silver.trips", f"{C}.raw.taxi_zones")
+FACTS_TABLES = datasets.facts_tables()  # the default dataset's preferred tables (its config's `prefer`)
 FACTS_TTL_S = 900          # a table's facts are re-measured after 15 minutes
 MAX_TABLES = 4
 COMMENT_CHARS = 80
@@ -68,6 +70,7 @@ def _table_block(full_name: str) -> str:
     stats = {c.name: c for c in prof.columns}
     when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     head = f"{desc.full_name} ({(desc.table_type or 'table').lower()}, {prof.row_count:,} rows, measured {when})"
+    notes = datasets.column_notes(desc.full_name)  # a person's meaning for each column, from the dataset config
     lines = [head + (f": {_cut(desc.comment, 200)}" if desc.comment else "")]
     for col in desc.columns:
         parts = [f"{col.name} {col.type}"]
@@ -85,6 +88,8 @@ def _table_block(full_name: str) -> str:
                                                 for row in c.top_values if len(row) >= 2))
         if col.comment:
             parts.append(f'"{_cut(col.comment, COMMENT_CHARS)}"')
+        if notes.get(col.name.lower()):
+            parts.append(f"meaning: {_cut(notes[col.name.lower()], 160)}")
         lines.append("- " + "; ".join(parts))
     return "\n".join(lines)
 
@@ -111,9 +116,9 @@ def _unique(tables) -> list[str]:
     return out[:MAX_TABLES]
 
 
-def build_tables(spec) -> list[str]:
-    """The spec's source tables first (they are what the build reads), then the preferred tables."""
-    return _unique([*(spec.source_tables or []), *FACTS_TABLES])
+def build_tables(spec, dataset_id: str | None = None) -> list[str]:
+    """The spec's source tables first (they are what the build reads), then the dataset's preferred tables."""
+    return _unique([*(spec.source_tables or []), *datasets.facts_tables(dataset_id)])
 
 
 HEADER = ("TABLE FACTS (measured by code for this run): every column with its type; a profile (nulls, approximate "

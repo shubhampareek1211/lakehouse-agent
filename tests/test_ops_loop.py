@@ -43,11 +43,11 @@ def db(monkeypatch):
 @pytest.fixture
 def loop(db, monkeypatch):
     """Fakes for every LLM / Databricks step of run_ops. `script` lists what each round's precheck returns."""
-    state = {"investigate": [], "pre": [], "slow": [], "critic": [], "slow_calls": 0, "feedback": []}
+    state = {"investigate": [], "pre": [], "slow": [], "critic": [], "slow_calls": 0, "feedback": [], "contracts": []}
     monkeypatch.setattr(orchestrator, "span", lambda *a, **k: contextlib.nullcontext())
     monkeypatch.setattr(orchestrator, "trace_url", lambda _: None)
     monkeypatch.setattr(orchestrator, "_wait_dev_idle", lambda: None)
-    monkeypatch.setattr(orchestrator, "_dev_silver_text", lambda: ("-- current silver", None))
+    monkeypatch.setattr(orchestrator, "_dev_silver_text", lambda contract=None: ("-- current silver", None))
 
     async def investigate(ctx, feedback, previous, silver_text):
         state["feedback"].append(feedback)
@@ -57,7 +57,8 @@ def loop(db, monkeypatch):
         await ctx.event("tool_call", {"agent": "OpsInvestigator", "tool": "profile_table", "args": "{}"})
         return d
 
-    def precheck(runner, diag, calls, symptoms):
+    def precheck(runner, diag, calls, symptoms, contract=None):
+        state["contracts"].append(contract.dataset_id if contract else None)
         res = state["pre"].pop(0) if state["pre"] else [CheckResult(name="ops_diagnosis_matches_evidence",
                                                                       tier="ops", passed=True)]
         return res, "symptoms"
@@ -65,7 +66,8 @@ def loop(db, monkeypatch):
     async def review(ctx, diag, checks, silver_text):
         return state["critic"].pop(0) if state["critic"] else CriticVerdict(verdict="approve", summary="ok")
 
-    def run_in_dev(fix):
+    def run_in_dev(fix, contract=None):
+        state["contracts"].append(contract.dataset_id if contract else None)
         state["slow_calls"] += 1
         return state["slow"].pop(0) if state["slow"] else [CheckResult(name="ops_zone_ids_known", tier="ops",
                                                                          passed=True)]
@@ -204,7 +206,7 @@ def test_build_and_ops_approvals_do_not_cross(db, loop):
 
 def test_reject_ops_records_the_decision_and_undoes_the_dev_patch(db, loop, monkeypatch):
     undone = []
-    monkeypatch.setattr(ops_checks, "restore_if_current", lambda patch: undone.append(patch) or "restored")
+    monkeypatch.setattr(ops_checks, "restore_if_current", lambda patch, contract=None: undone.append(patch) or "restored")
     ctx = ops_run(db, loop)
     out = promote.reject_ops(ctx.run_id, "bob", "wrong column")
     assert out == {"status": "rejected", "dev_silver": "restored"} and undone == [PATCH]

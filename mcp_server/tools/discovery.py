@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel
 
 import config
+from agent import datasets
 from mcp_server.databricks_client import client
 from mcp_server.tools.common import parse_table_name, quoted, rows_as_dicts, tool
 
@@ -93,32 +94,54 @@ class Lineage(BaseModel):
     note: str = ""
 
 
-def _searchable() -> str:
-    return ", ".join(f"'{s}'" for s in SEARCHABLE_SCHEMAS)
+SEARCH_LIMIT = 25
+
+
+def _searchable(schemas=SEARCHABLE_SCHEMAS) -> str:
+    return ", ".join(f"'{s}'" for s in schemas)
+
+
+def search_scopes() -> list[tuple[str, tuple[str, ...]]]:
+    """(catalog, schemas) to search: this catalog's raw/bronze/silver/gold/sandbox first, then the sources of every
+    dataset config (agent/datasets.py; names there are validated identifiers)."""
+    scopes: dict[str, list[str]] = {config.CATALOG.lower(): list(SEARCHABLE_SCHEMAS)}
+    for source in sorted(datasets.governed_sources()):
+        catalog, schema = source.split(".")
+        found = scopes.setdefault(catalog, [])
+        if schema not in found:
+            found.append(schema)
+    return [(config.CATALOG if c == config.CATALOG.lower() else c, tuple(s)) for c, s in scopes.items()]
 
 
 @tool()
 def search_tables(query: str) -> SearchResult:
     """Find tables whose name, comment, or column names/comments match `query` (case-insensitive substring).
-    Searches the raw, bronze, silver, gold and sandbox schemas of the project catalog."""
-    c = config.CATALOG
+    Searches the raw, bronze, silver, gold and sandbox schemas of the project catalog, and the source schemas of
+    every configured dataset."""
     like = f"%{query.strip().lower()}%"
-    res = client().sql(f"""
-        SELECT t.table_schema, t.table_name, t.table_type, t.comment,
-               collect_set(CASE WHEN lower(col.column_name) LIKE :q OR lower(coalesce(col.comment, '')) LIKE :q
-                                THEN col.column_name END) AS cols
-        FROM {c}.information_schema.tables t
-        LEFT JOIN {c}.information_schema.columns col
-          ON col.table_schema = t.table_schema AND col.table_name = t.table_name
-        WHERE t.table_schema IN ({_searchable()}) AND t.table_name NOT LIKE '\\_scratch\\_%' AND t.table_name NOT LIKE '\\_\\_%'
-          AND t.table_name NOT LIKE 'tmp\\_%'
-        GROUP BY ALL
-        HAVING lower(t.table_name) LIKE :q OR lower(coalesce(t.comment, '')) LIKE :q OR size(cols) > 0
-        ORDER BY t.table_schema, t.table_name""", {"q": like}, max_rows=25)
-    hits = [TableHit(full_name=f"{c}.{r[0]}.{r[1]}", table_type=r[2], comment=r[3],
-                     matched_columns=json.loads(r[4]) if isinstance(r[4], str) else (r[4] or []))
-            for r in res.rows]
-    return SearchResult(query=query, tables=hits, truncated=res.truncated)
+    hits: list[TableHit] = []
+    truncated = False
+    for c, schemas in search_scopes():
+        if len(hits) >= SEARCH_LIMIT:
+            truncated = True
+            break
+        res = client().sql(f"""
+            SELECT t.table_schema, t.table_name, t.table_type, t.comment,
+                   collect_set(CASE WHEN lower(col.column_name) LIKE :q OR lower(coalesce(col.comment, '')) LIKE :q
+                                    THEN col.column_name END) AS cols
+            FROM {c}.information_schema.tables t
+            LEFT JOIN {c}.information_schema.columns col
+              ON col.table_schema = t.table_schema AND col.table_name = t.table_name
+            WHERE t.table_schema IN ({_searchable(schemas)}) AND t.table_name NOT LIKE '\\_scratch\\_%' AND t.table_name NOT LIKE '\\_\\_%'
+              AND t.table_name NOT LIKE 'tmp\\_%'
+            GROUP BY ALL
+            HAVING lower(t.table_name) LIKE :q OR lower(coalesce(t.comment, '')) LIKE :q OR size(cols) > 0
+            ORDER BY t.table_schema, t.table_name""", {"q": like}, max_rows=SEARCH_LIMIT - len(hits))
+        hits += [TableHit(full_name=f"{c}.{r[0]}.{r[1]}", table_type=r[2], comment=r[3],
+                          matched_columns=json.loads(r[4]) if isinstance(r[4], str) else (r[4] or []))
+                 for r in res.rows]
+        truncated = truncated or res.truncated
+    return SearchResult(query=query, tables=hits, truncated=truncated)
 
 
 @tool()
@@ -153,10 +176,14 @@ def sample_rows(full_name: str, n: int = 10) -> Sample:
     """Up to 20 rows from a table (no particular order)."""
     n = max(1, min(int(n), 20))
     res = client().sql(f"SELECT * FROM {quoted(full_name)} LIMIT {n}", max_rows=n)
-    return Sample(full_name=full_name, columns=res.columns, rows=res.rows, truncated=res.truncated)
+    table = ".".join(parse_table_name(full_name))
+    hidden = [i for i, col in enumerate(res.columns) if datasets.is_sensitive(table, col)]
+    rows = [[SENSITIVE if i in hidden else v for i, v in enumerate(row)] for row in res.rows] if hidden else res.rows
+    return Sample(full_name=full_name, columns=res.columns, rows=rows, truncated=res.truncated)
 
 
 _NUMERIC = ("int", "bigint", "smallint", "tinyint", "double", "float", "decimal")
+SENSITIVE = "<sensitive>"  # shown instead of the values of a column a dataset config marks sensitive
 ALL_VALUES_UP_TO = 10  # profile_table lists every value of a text column with at most this many
 
 
@@ -180,11 +207,14 @@ def profile_table(full_name: str, columns: list[str] | None = None) -> TableProf
     profiles = []
     for i, c in enumerate(cols):
         nulls, distinct, mn, mx, med = row[1 + 5 * i: 6 + 5 * i]
+        if datasets.is_sensitive(desc.full_name, c.name):  # counts only: no value of it leaves this tool
+            mn = mx = med = None
         prof = ColumnProfile(name=c.name, type=c.type, nulls=int(nulls),
                              null_pct=round(100 * int(nulls) / total, 3) if total else 0.0,
                              approx_distinct=int(distinct) if distinct is not None else None, min=mn, max=mx,
                              median=float(med) if med is not None else None)
-        if c.type.lower() == "string" and prof.approx_distinct and prof.approx_distinct <= 50 and len(profiles) < 30:
+        if c.type.lower() == "string" and prof.approx_distinct and prof.approx_distinct <= 50 and len(profiles) < 30 \
+                and not datasets.is_sensitive(desc.full_name, c.name):
             # every value when there are only a few (an agent then needn't SELECT DISTINCT: e.g. 'N/A' was 6th of 7
             # pickup boroughs and missing from a top 5); the top 5 otherwise
             k = ALL_VALUES_UP_TO + 2 if prof.approx_distinct <= ALL_VALUES_UP_TO else 5  # +2: the count is approximate

@@ -10,12 +10,12 @@
 
 <section class="panel pad stack-s hidden" id="welcome" aria-labelledby="welcome-h">
   <h2 id="welcome-h">Start here</h2>
-  <p>Lakehouse Agent is an AI data engineer for a Databricks lakehouse of NYC taxi trips. Describe a table in plain words and it writes, tests and documents it in dev. When the pipeline breaks, it finds the cause and fixes it in dev. Ask it a question and it answers with the SQL that proves each number. Nothing reaches the production (gold) tables until a person approves the exact file that will be written.</p>
-  <p class="label">For analysts and data engineers who want governed tables without hand-writing the pipeline.</p>
+  <p>Lakehouse Agent is an AI data engineer for a Databricks lakehouse. Describe a table in plain words and it writes, tests and documents it in dev. When the pipeline breaks, it finds the cause and fixes it in dev. Ask it a question and it answers with the SQL that proves each number. Nothing reaches the production (gold) tables until a person approves the exact file that will be written.</p>
+  <p class="label">For analysts and data engineers who want governed tables without hand-writing the pipeline. You are working on <strong>{{ dataset.title }}</strong>; switch datasets at the top right or on the <a href="/datasets">Data</a> page.</p>
   <ol class="stack-s">
-    <li><a href="/build">Build a table</a>: keep the sample request (airport pickups by day), select <em>Read my request</em>, check the spec, then <em>Confirm and build</em>. Takes 3 to 5 minutes and ends waiting for your approval.</li>
-    <li><a href="/explore">Ask a question</a>: keep “negative fares in March” and select <em>Ask</em>. About a minute; code re-runs the evidence SQL and marks the answer Verified.</li>
-    <li><a href="/ops">Run an ops drill</a>: plant <em>Null spike</em>, then <em>Investigate</em>. Takes 5 to 8 minutes; the agent names the fault and fixes it in dev. Select <em>Reset dev data</em> when you finish.</li>
+    {% if try.build %}<li><a href="/build">Build a table</a>: keep the sample request ({{ try.build[0][0] | lower }}), select <em>Read my request</em>, check the spec, then <em>Confirm and build</em>. Takes 3 to 5 minutes and ends waiting for your approval.</li>{% endif %}
+    {% if try.explore %}<li><a href="/explore">Ask a question</a>: keep “{{ try.explore[0][0] | lower }}” and select <em>Ask</em>. About a minute; code re-runs the evidence SQL and marks the answer Verified.</li>{% endif %}
+    {% if dataset_ops %}<li><a href="/ops">Run an ops drill</a>: plant <em>Null spike</em>, then <em>Investigate</em>. Takes 5 to 8 minutes; the agent names the fault and fixes it in dev. Select <em>Reset dev data</em> when you finish.</li>{% endif %}
   </ol>
   <p>Or replay a finished run for free: <a href="/history?status=promoted">a promoted build</a> or <a href="/history?mode=ops&amp;status=resolved">a resolved ops drill</a>.</p>
 </section>

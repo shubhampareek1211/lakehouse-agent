@@ -15,6 +15,10 @@ Identity: always the agent service principal (mcp_server.databricks_client.clien
 the sandbox schema (volume raw_dev and the dev pipeline) and may append to agent_ops. Faults touch DEV data only.
 Fault rows (except duplicate_file) are shifted by JITTER_S seconds so that they are new trips, not cross-file copies
 of the healthy file: otherwise every fault would also look like duplicate_file.
+
+Which columns each fault touches comes from the dataset's ops contract (agent/ops_contract.py; default TAXI): the
+null_spike / bad_join_key column, the drifted and type-changed value column, the timestamps to shift, the landing
+folder. Every function takes the dataset (dataset_id=None: the default dataset) or the contract.
 """
 import io
 import json
@@ -28,27 +32,35 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 import config
+from agent.ops_contract import TAXI, OpsContract, for_dataset
 from mcp_server.databricks_client import client
 
 FAULT_TYPES = ("schema_drift", "type_change", "duplicate_file", "null_spike", "bad_join_key")
 PREFIX = "fault_"
 DEFAULT_ROWS = 200_000       # rows in a fault file (the healthy 2024-01 file has ~3M)
 JITTER_S = 17
-NULL_SPIKE_SHARE = 0.30
-BAD_KEY_SHARE = 0.20
-DRIFT_RENAME = ("tip_amount", "tip_amt")
-DRIFT_EXTRA = "cbd_congestion_fee"   # a column the TLC really added later (2025), so it looks plausible
+NULL_SPIKE_SHARE = TAXI.spike_share
+BAD_KEY_SHARE = TAXI.bad_key_share
+DRIFT_RENAME = TAXI.drift_rename     # taxi: tip_amount -> tip_amt
+DRIFT_EXTRA = TAXI.drift_extra       # taxi: cbd_congestion_fee, a column the TLC really added later (2025)
 LOCK_WAIT_S = 30
-BASELINE_SILVER = Path(config.ROOT) / "pipelines" / "silver" / "trips.sql"
-DEV_TABLES = (f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips")
+BASELINE_SILVER: Path = TAXI.baseline_file
+DEV_TABLES = TAXI.dev_tables
 
 
 class FaultError(RuntimeError):
     """The fault could not be injected or reset (bad type, no source file, dev pipeline busy)."""
 
 
-def source_dir() -> str:
-    return f"/Volumes/{config.CATALOG}/sandbox/raw_dev/yellow"
+def contract_for(dataset_id: str | None) -> OpsContract:
+    c = for_dataset(dataset_id)
+    if c is None:
+        raise FaultError(f"dataset {dataset_id!r} has no ops contract, so there is nothing to plant a fault in")
+    return c
+
+
+def source_dir(contract: OpsContract = TAXI) -> str:
+    return contract.landing
 
 
 # --------------------------------------------------------------------------------------------- pure transforms
@@ -60,8 +72,8 @@ def sample(table: pa.Table, rows: int, seed: int) -> pa.Table:
     return table.take(pa.array(idx))
 
 
-def _jitter(table: pa.Table) -> pa.Table:
-    for name in ("tpep_pickup_datetime", "tpep_dropoff_datetime"):
+def _jitter(table: pa.Table, contract: OpsContract = TAXI) -> pa.Table:
+    for name in contract.jitter:
         if name in table.column_names:
             col = table[name]
             unit = getattr(col.type, "unit", "us")
@@ -74,39 +86,44 @@ def _mask(n: int, share: float, rng: random.Random) -> pa.Array:
     return pa.array([rng.random() < share for _ in range(n)])
 
 
-def make_fault(table: pa.Table, fault_type: str, seed: int = 0) -> tuple[pa.Table, dict]:
+def make_fault(table: pa.Table, fault_type: str, seed: int = 0,
+               contract: OpsContract = TAXI) -> tuple[pa.Table, dict]:
     """Return (damaged table, ground truth: column, magnitude, details). Deterministic for a given seed."""
     if fault_type not in FAULT_TYPES:
         raise FaultError(f"unknown fault type {fault_type!r}; choose one of {', '.join(FAULT_TYPES)}")
+    c = contract
     rng = random.Random(seed)
     if fault_type == "duplicate_file":
         return table, {"column": None, "magnitude": 1.0,
                        "details": f"{table.num_rows:,} rows copied unchanged from the healthy file"}
-    t = _jitter(table)
+    t = _jitter(table, c)
     names = t.column_names
     if fault_type == "schema_drift":
-        old, new = DRIFT_RENAME
-        t = t.rename_columns([new if c == old else c for c in names])
-        t = t.append_column(DRIFT_EXTRA, pa.array([0.0] * t.num_rows, type=pa.float64()))
+        old, new = c.drift_rename
+        t = t.rename_columns([new if n == old else n for n in names])
+        t = t.append_column(c.drift_extra, pa.array([0.0] * t.num_rows, type=pa.float64()))
         return t, {"column": old, "magnitude": 1.0,
-                   "details": f"column {old} renamed to {new}; new column {DRIFT_EXTRA} added"}
+                   "details": f"column {old} renamed to {new}; new column {c.drift_extra} added"}
     if fault_type == "type_change":
-        i = names.index("fare_amount")
-        t = t.set_column(i, "fare_amount", pc.cast(t["fare_amount"], pa.string()))
-        return t, {"column": "fare_amount", "magnitude": 1.0, "details": "fare_amount written as a string"}
-    col = t["PULocationID"]
+        col_name = c.type_change
+        i = names.index(col_name)
+        t = t.set_column(i, col_name, pc.cast(t[col_name], pa.string()))
+        return t, {"column": col_name, "magnitude": 1.0, "details": f"{col_name} written as a string"}
+    spike = c.spike[0]
+    col = t[spike]
     if fault_type == "null_spike":
-        mask = _mask(t.num_rows, NULL_SPIKE_SHARE, rng)
+        mask = _mask(t.num_rows, c.spike_share, rng)
         new_col = pc.if_else(mask, pa.scalar(None, type=col.type), col)
-        what = f"{NULL_SPIKE_SHARE:.0%} of PULocationID set to NULL"
+        what = f"{c.spike_share:.0%} of {spike} set to NULL"
     else:  # bad_join_key
-        mask = _mask(t.num_rows, BAD_KEY_SHARE, rng)
-        bad = pa.array([300 + rng.randrange(100) for _ in range(t.num_rows)], type=col.type)
+        mask = _mask(t.num_rows, c.bad_key_share, rng)
+        base = c.bad_key_base
+        bad = pa.array([base + rng.randrange(100) for _ in range(t.num_rows)], type=col.type)
         new_col = pc.if_else(mask, bad, col)
-        what = f"{BAD_KEY_SHARE:.0%} of PULocationID set to ids 300-399 (not in taxi_zones)"
+        what = f"{c.bad_key_share:.0%} of {spike} set to ids {base}-{base + 99} (not in {c.lookup_label})"
     hit = pc.sum(pc.cast(mask, pa.int64())).as_py() or 0
-    t = t.set_column(names.index("PULocationID"), "PULocationID", new_col)
-    return t, {"column": "PULocationID", "magnitude": round(hit / t.num_rows, 4) if t.num_rows else 0.0,
+    t = t.set_column(names.index(spike), spike, new_col)
+    return t, {"column": spike, "magnitude": round(hit / t.num_rows, 4) if t.num_rows else 0.0,
                "details": what}
 
 
@@ -131,23 +148,23 @@ def to_parquet(table: pa.Table) -> bytes:
 
 
 # --------------------------------------------------------------------------------------------- volume + agent_ops
-def _list(db) -> list[tuple[str, str]]:
-    """(path, name) of the files in the dev source folder."""
+def _list(db, contract: OpsContract = TAXI) -> list[tuple[str, str]]:
+    """(path, name) of the files in the dataset's dev landing folder."""
     out = []
-    for e in db.w.files.list_directory_contents(source_dir()):
+    for e in db.w.files.list_directory_contents(source_dir(contract)):
         if not getattr(e, "is_directory", False):
             path = e.path
             out.append((path, getattr(e, "name", None) or path.rsplit("/", 1)[-1]))
     return out
 
 
-def base_file(db) -> str:
-    """The healthy file a fault is made from: a 2024-01 Parquet file that is not itself a fault."""
-    healthy = sorted(p for p, n in _list(db) if n.endswith(".parquet") and not n.startswith(PREFIX))
+def base_file(db, contract: OpsContract = TAXI) -> str:
+    """The healthy file a fault is made from: a landed Parquet file that is not itself a fault (taxi: 2024-01)."""
+    healthy = sorted(p for p, n in _list(db, contract) if n.endswith(".parquet") and not n.startswith(PREFIX))
     if not healthy:
-        raise FaultError(f"no healthy Parquet file in {source_dir()}")
-    jan = [p for p in healthy if "2024-01" in p.rsplit("/", 1)[-1]]
-    return (jan or healthy)[0]
+        raise FaultError(f"no healthy Parquet file in {source_dir(contract)}")
+    hinted = [p for p in healthy if contract.base_hint and contract.base_hint in p.rsplit("/", 1)[-1]]
+    return (hinted or healthy)[0]
 
 
 def _dev_lock():
@@ -166,26 +183,28 @@ def _start_update(db, full_refresh: bool = False) -> tuple[str | None, str | Non
     return db.start_update(pid, full_refresh=full_refresh), None
 
 
-def inject(fault_type: str, *, seed: int = 0, rows: int = DEFAULT_ROWS, start_update: bool = True) -> dict:
+def inject(fault_type: str, *, seed: int = 0, rows: int = DEFAULT_ROWS, start_update: bool = True,
+           dataset_id: str | None = None) -> dict:
     """Land one damaged file in the dev source volume and record its ground truth (also returned).
 
     With start_update (default), a normal dev update is started (not awaited) so bronze/silver ingest the file, as a
     scheduled pipeline run would. That update is billable (serverless, ~1-3 min)."""
     if fault_type not in FAULT_TYPES:
         raise FaultError(f"unknown fault type {fault_type!r}; choose one of {', '.join(FAULT_TYPES)}")
+    c = contract_for(dataset_id)
     db = client()
     lock = _dev_lock()
     if not lock.acquire(timeout=LOCK_WAIT_S):
         raise FaultError("the dev pipeline is busy with a pipeline check; try again in a few minutes")
     try:
-        src = base_file(db)
+        src = base_file(db, c)
         data = db.w.files.download(src).contents.read()
-        table, truth = make_fault(read_rows(data, rows, seed), fault_type, seed)
-        path = f"{source_dir()}/{PREFIX}{uuid.uuid4().hex[:8]}.parquet"
+        table, truth = make_fault(read_rows(data, rows, seed), fault_type, seed, c)
+        path = f"{source_dir(c)}/{PREFIX}{uuid.uuid4().hex[:8]}.parquet"
         db.w.files.upload(path, io.BytesIO(to_parquet(table)), overwrite=False)
         row = {"fault_id": str(uuid.uuid4()), "fault_type": fault_type, "file": path,
                "ts": datetime.now(timezone.utc).isoformat(), "rows": table.num_rows, "seed": seed,
-               "base_file": src, **truth}
+               "base_file": src, "dataset": c.dataset_id, **truth}
         db.ops_insert("injected_faults", [{"fault_id": row["fault_id"], "ts": row["ts"], "fault_type": fault_type,
                                            "file": path, "status": "active", "payload": row}])
         if start_update:
@@ -197,42 +216,47 @@ def inject(fault_type: str, *, seed: int = 0, rows: int = DEFAULT_ROWS, start_up
         lock.release()
 
 
-def active_faults() -> list[dict]:
+def active_faults(dataset_id: str | None = None) -> list[dict]:
+    """Planted and not reset; with a dataset, only that dataset's (faults from before datasets are the taxi's)."""
     r = client().sql(f"SELECT payload FROM {config.AGENT_OPS}.injected_faults_current WHERE status = 'active' "
                      f"ORDER BY ts DESC", max_rows=200)
-    return [json.loads(p) for (p,) in r.rows]
+    out = [json.loads(p) for (p,) in r.rows]
+    if dataset_id is not None:
+        out = [f for f in out if (f.get("dataset") or TAXI.dataset_id) == dataset_id]
+    return out
 
 
-def restore_baseline_silver() -> str | None:
-    """Write the repo's silver/trips.sql back into the dev pipeline (guarded). Returns an error or None."""
+def restore_baseline_silver(contract: OpsContract = TAXI) -> str | None:
+    """Write the dataset's baseline silver file back into the dev pipeline (guarded). Returns an error or None."""
     from mcp_server.tools import pipelines as pt
-    w = pt.write_pipeline_file.__wrapped__("silver", "trips.sql", BASELINE_SILVER.read_text())
+    w = pt.write_pipeline_file.__wrapped__("silver", contract.silver_file, contract.baseline_silver())
     return None if w.ok else w.error
 
 
-def reset(*, start_refresh: bool = True, wait: bool = False) -> dict:
+def reset(*, start_refresh: bool = True, wait: bool = False, dataset_id: str | None = None) -> dict:
     """Undo every fault: delete fault_* files from the dev source volume, mark the open faults reset, restore the
     baseline dev silver file (an approved ops patch may read columns that only the fault created), then start a
     dev FULL refresh (billable, several minutes) so bronze forgets the fault rows and any drifted schema.
     With wait=True, also waits for the refresh and re-caches baseline profiles."""
+    c = contract_for(dataset_id)
     db = client()
     lock = _dev_lock()
     if not lock.acquire(timeout=LOCK_WAIT_S):
         raise FaultError("the dev pipeline is busy with a pipeline check; try again in a few minutes")
     try:
         removed = []
-        for path, name in _list(db):
+        for path, name in _list(db, c):
             if name.startswith(PREFIX):
                 db.w.files.delete(path)
                 removed.append(path)
-        closed = active_faults()
+        closed = active_faults(c.dataset_id)
         if closed:
             now = datetime.now(timezone.utc).isoformat()
             db.ops_insert("injected_faults", [{"fault_id": f["fault_id"], "ts": now, "fault_type": f["fault_type"],
                                                "file": f["file"], "status": "reset", "payload": {**f, "reset_ts": now}}
                                               for f in closed])
         out: dict = {"removed_files": removed, "faults_closed": [f["fault_id"] for f in closed]}
-        err = restore_baseline_silver()
+        err = restore_baseline_silver(c)
         out["silver_restored"] = err is None
         if err:
             out["silver_restore_error"] = err
@@ -246,22 +270,23 @@ def reset(*, start_refresh: bool = True, wait: bool = False) -> dict:
                 now = datetime.now(timezone.utc).isoformat()
                 db.ops_insert("injected_faults", [{"fault_id": f"reset_{uuid.uuid4().hex[:12]}", "ts": now,
                                                    "fault_type": "none", "file": "", "status": "reset",
-                                                   "payload": {"reset_ts": now, "note": "reset with no fault planted"}}])
+                                                   "payload": {"reset_ts": now, "dataset": c.dataset_id,
+                                                               "note": "reset with no fault planted"}}])
     finally:
         lock.release()
     if wait and out.get("update_id"):
         out["state"] = db.wait_update(config.DEV_PIPELINE_ID, out["update_id"], timeout_s=2400)
         if out["state"] == "COMPLETED":
-            out["profiles"] = profile_baseline()
+            out["profiles"] = profile_baseline(c)
     return out
 
 
-def profile_baseline() -> list[str]:
+def profile_baseline(contract: OpsContract = TAXI) -> list[str]:
     """Profile the dev bronze and silver tables now (warehouse queries), so the next profile_table call by the
     investigator compares against a healthy baseline (vs_previous)."""
     from mcp_server.tools.discovery import profile_table
     done = []
-    for t in DEV_TABLES:
+    for t in contract.dev_tables:
         p = profile_table.__wrapped__(t)
         done.append(f"{t}: {p.row_count:,} rows")
     return done

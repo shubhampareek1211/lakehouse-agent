@@ -97,6 +97,9 @@ class RunContext:
     # The web session that started the run (agent/session_memory.py). Stored in the runs rows only, never in
     # summary()/events, which are public replay: the id is the session's capability.
     session_id: str | None = None
+    # The dataset the run works on (config/datasets/<id>.yaml): its config decides the data paragraph, the facts
+    # tables and the governed sources. "" means the default dataset. Public: it is in summary() and the events.
+    dataset_id: str = ""
     memory: str = ""  # the session's note for the explorer / spec reader (session_memory.context_for); not persisted
     _seq: int = 0
     _events: list[dict] = field(default_factory=list)
@@ -104,9 +107,14 @@ class RunContext:
 
     @classmethod
     def new(cls, mode: str, request: str, spec: RequestSpec | None = None, emit: Emit = None,
-            session_id: str | None = None) -> "RunContext":
+            session_id: str | None = None, dataset_id: str | None = None) -> "RunContext":
+        from agent import datasets
+        try:
+            dataset = datasets.get(dataset_id).id
+        except KeyError as e:
+            raise ValueError(str(e)) from None
         ctx = cls(run_id=f"{mode}_{datetime.now(timezone.utc):%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}", mode=mode,
-                  request=request, spec=spec, emit=emit, session_id=session_id)
+                  request=request, spec=spec, emit=emit, session_id=session_id, dataset_id=dataset)
         ctx._record_status("created")
         return ctx
 
@@ -147,7 +155,8 @@ class RunContext:
                                  for r in results]
 
     def summary(self) -> dict:
-        return {"request": self.request, "spec": self.spec.model_dump(mode="json") if self.spec else None,
+        return {"request": self.request, "dataset": self.dataset_id,
+                "spec": self.spec.model_dump(mode="json") if self.spec else None,
                 "status": self.status, "rounds": self.round, "usage": self.usage.as_dict(),
                 "seconds": round(time.monotonic() - self.started, 1), "trace_id": self.trace_id,
                 "result": self.result}
@@ -193,7 +202,7 @@ class RunContext:
         ctx = cls(run_id=run_id, mode=mode, request=p["request"],
                   spec=RequestSpec.model_validate(p["spec"]) if p.get("spec") else None, status=status,
                   round=p.get("rounds", 0), trace_id=p.get("trace_id"), result=p.get("result") or {},
-                  session_id=p.get("session_id"),
+                  session_id=p.get("session_id"), dataset_id=p.get("dataset") or "",
                   usage=Usage(tokens=u.get("tokens") or {}, llm_seconds=float(u.get("llm_seconds") or 0.0)),
                   started=time.monotonic() - float(p.get("seconds") or 0.0))
         art = db.sql(f"SELECT round, payload FROM {AGENT_OPS}.artifacts WHERE run_id = :r AND kind = 'build' "
