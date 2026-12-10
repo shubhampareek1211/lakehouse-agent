@@ -54,9 +54,11 @@ def test_the_header_picker_lists_every_dataset_and_switching_sets_the_cookie(two
 def test_samples_and_the_welcome_follow_the_dataset(two):
     build = two.get("/build").text
     assert "airport pickups (JFK, LGA, EWR)" in build                      # taxi by default, as before
+    assert "<span>NYC TLC yellow-taxi lakehouse on Azure Databricks.</span>" in build   # the footer, unchanged
     pick(two, "bakehouse")
     build, explore, home = two.get("/build").text, two.get("/explore").text, two.get("/").text
     assert "Create a daily table of revenue by franchise for May 2024." in build and "airport" not in build
+    assert "<span>Bakehouse retail sales lakehouse on Azure Databricks.</span>" in build and "yellow-taxi lake" not in build
     assert "Which franchise had the most sales in May 2024" in explore
     assert "You are working on <strong>Bakehouse retail sales</strong>" in home
     assert "keep the sample request (daily revenue by shop)" in home

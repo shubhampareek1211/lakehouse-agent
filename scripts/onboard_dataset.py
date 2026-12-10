@@ -5,10 +5,12 @@
 
 What code does (read-only, agent identity): lists the schema's tables (at most MAX_TABLES), profiles each one with
 profile_table, and infers roles from the measurements:
-  key          a column whose distinct count equals the row count (checked exactly with SQL)
+  key          one per table: an integer (or *id / *key named) column with no NULLs whose approximate distinct
+               count is within KEY_TOLERANCE of the row count, confirmed exactly with SQL (key-like names first)
   time         timestamp / date columns
   measure      other numeric columns;  dimension: text columns with few distinct values
-  reference    a column named like another table's key whose every value has a match there (checked with SQL)
+  reference    a column named like another table's key (also across short table prefixes: o_custkey ->
+               c_custkey) whose every value has a match there (checked with SQL)
   sensitive    names that look personal or secret (email, phone, address, name, card, ...): flagged, never profiled
                for values in the draft
 What one LLM call does (unless --no-llm): drafts the title, a description, what each table and column means,
@@ -40,6 +42,12 @@ SENSITIVE_NAME = re.compile(r"(e_?mail|phone|address|first_?name|last_?name|full
                             r"birth|dob|tax_?id|iban|account_?number)", re.I)
 _NUMERIC = ("int", "bigint", "smallint", "tinyint", "double", "float", "decimal", "long")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_INTEGER = ("int", "bigint", "smallint", "tinyint", "long")
+_KEYLIKE = re.compile(r"(id|key)$", re.I)
+# approx_distinct (HyperLogLog) is several % off on large tables (samples.tpch.orders: o_orderkey missed a 2%
+# window); the exact count(DISTINCT) decides, so the window only limits how many exact checks run
+KEY_TOLERANCE = 0.10
+MAX_KEY_CHECKS = 3
 
 
 def _ident(name: str) -> str:
@@ -55,8 +63,15 @@ def list_tables(runner, catalog: str, schema: str) -> list[str]:
     return [row[0] for row in r.rows][:MAX_TABLES]
 
 
+def stem(column: str) -> str:
+    """A column name without a short table prefix (TPC-H style: o_custkey -> custkey), lower case."""
+    c = column.lower()
+    head, sep, rest = c.partition("_")
+    return rest if sep and rest and len(head) <= 3 else c
+
+
 def infer_roles(profile, runner, table: str) -> dict[str, str]:
-    """column -> role, from a TableProfile (and one exact SQL check for key candidates)."""
+    """column -> role, from a TableProfile (and at most MAX_KEY_CHECKS exact SQL checks for the key)."""
     roles: dict[str, str] = {}
     n = profile.row_count
     for c in profile.columns:
@@ -65,15 +80,21 @@ def infer_roles(profile, runner, table: str) -> dict[str, str]:
             roles[c.name] = "sensitive"
         elif t.startswith(("timestamp", "date")):
             roles[c.name] = "time"
-        elif n and c.approx_distinct and c.nulls == 0 and abs(c.approx_distinct - n) <= max(1, 0.02 * n) and \
-                _exact_unique(runner, table, c.name, n):
-            roles[c.name] = "key"
         elif t.startswith(_NUMERIC):
             roles[c.name] = "measure"
         elif t == "string" and c.approx_distinct is not None and c.approx_distinct <= 50:
             roles[c.name] = "dimension"
         else:
             roles[c.name] = "attribute"
+    candidates = [c for c in profile.columns
+                  if n and c.approx_distinct and c.nulls == 0 and roles[c.name] not in ("sensitive", "time")
+                  and ((c.type or "").lower().startswith(_INTEGER) or _KEYLIKE.search(c.name))
+                  and abs(c.approx_distinct - n) <= max(1, KEY_TOLERANCE * n)]
+    candidates.sort(key=lambda c: not _KEYLIKE.search(c.name))   # stable: key-like names first, then column order
+    for c in candidates[:MAX_KEY_CHECKS]:
+        if _exact_unique(runner, table, c.name, n):
+            roles[c.name] = "key"
+            break
     return roles
 
 
@@ -83,13 +104,19 @@ def _exact_unique(runner, table: str, column: str, rows: int) -> bool:
 
 
 def infer_references(tables: dict[str, dict], runner) -> list[dict]:
-    """child.column -> parent.key where the names match and every child value has a match (checked with SQL)."""
-    keys = {col.lower(): (t, col) for t, info in tables.items() for col, role in info["roles"].items() if role == "key"}
+    """child.column -> parent.key where the names match (up to a short table prefix, see stem) and every child value
+    has a match (checked with SQL). A name that is the key of two tables is ambiguous and skipped."""
+    by_stem: dict[str, list[tuple[str, str]]] = {}
+    for t, info in tables.items():
+        for col, role in info["roles"].items():
+            if role == "key":
+                by_stem.setdefault(stem(col), []).append((t, col))
+    keys = {s: v[0] for s, v in by_stem.items() if len(v) == 1}
     out = []
     for t, info in tables.items():
         for col, role in info["roles"].items():
-            parent = keys.get(col.lower())
-            if role == "key" or not parent or parent[0] == t:
+            parent = keys.get(stem(col))
+            if role in ("key", "sensitive") or not parent or parent[0] == t:
                 continue
             pt, pcol = parent
             r = runner.sql(f"SELECT count(*) FROM {t} c LEFT ANTI JOIN {pt} p ON p.`{_ident(pcol)}` = c.`{_ident(col)}` "
@@ -105,6 +132,10 @@ def measure(runner, catalog: str, schema: str, profile_fn) -> dict[str, dict]:
     for name in list_tables(runner, catalog, schema):
         full = f"{catalog}.{schema}.{name}"
         prof = profile_fn(full)
+        if not prof.columns:  # seen once (12/10): information_schema.columns returned no rows for existing tables
+            prof = profile_fn(full)
+        if not prof.columns:
+            raise ValueError(f"{full}: its profile has no columns (information_schema returned none); try again later")
         tables[full] = {"rows": prof.row_count, "profile": prof, "roles": infer_roles(prof, runner, full)}
     return tables
 
