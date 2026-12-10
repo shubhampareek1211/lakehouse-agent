@@ -176,6 +176,15 @@ def test_silver_checks_fail_until_the_fix_quarantines_the_bad_rows():
     assert names(oc.silver_checks(lake((sales(), HEALTHY), (bad, FAULT)), C))["ops_refs_known"] is False
 
 
+def test_warehouse_type_names_match_the_contract():
+    """information_schema says LONG for BIGINT: the healthy live bakehouse silver failed ops_silver_columns_typed."""
+    assert [oc._norm_type(t) for t in ("LONG", "long", "SHORT", "BYTE", "DECIMAL(10,2)", "TIMESTAMP_NTZ", "INT")] == [
+        "BIGINT", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "TIMESTAMP", "INT"]
+    r = lake((sales(), HEALTHY))
+    r.con.execute("UPDATE information_schema__columns SET data_type = 'LONG' WHERE data_type = 'BIGINT'")
+    assert names(oc.silver_checks(r, C))["ops_silver_columns_typed"]
+
+
 def test_a_patch_must_keep_the_contracts_silver_name_and_bronze_read():
     ok = render_silver(C).replace("FROM ${bronze}.bakehouse_sales_bronze t;",
                                   "FROM ${bronze}.bakehouse_sales_bronze t WHERE t.franchiseID IS NOT NULL;")

@@ -51,8 +51,12 @@ RETAINED_MIN = TAXI.thresholds["retained"]
 RAW_COLUMNS, BRONZE_COLUMNS = TAXI.raw_columns, TAXI.bronze_columns
 SILVER_TYPES, SILVER_TO_RAW = TAXI.silver_types, TAXI.silver_to_raw   # silver column -> type; renamed -> raw name
 BRONZE_KEY, SILVER_KEY = TAXI.bronze_key, TAXI.silver_key
+# information_schema.columns.data_type names BIGINT/SMALLINT/TINYINT as LONG/SHORT/BYTE (seen on the bakehouse
+# contract, 12/10; taxi uses only INT and DOUBLE); DuckDB stand-ins use the SQL names.
 _TYPE_ALIASES = {"INTEGER": "INT", "VARCHAR": "STRING", "TEXT": "STRING", "FLOAT8": "DOUBLE",
-                 "TIMESTAMP_NTZ": "TIMESTAMP", "TIMESTAMP WITH TIME ZONE": "TIMESTAMP"}
+                 "TIMESTAMP_NTZ": "TIMESTAMP", "TIMESTAMP WITH TIME ZONE": "TIMESTAMP",
+                 "LONG": "BIGINT", "INT8": "BIGINT", "SHORT": "SMALLINT", "INT2": "SMALLINT", "BYTE": "TINYINT",
+                 "INT1": "TINYINT", "INT4": "INT", "REAL": "FLOAT", "FLOAT4": "FLOAT"}
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _GROUND_TRUTH = re.compile(r"\b(agent_ops|governance|injected_faults)\b", re.I)
 
@@ -63,6 +67,7 @@ def _pct(x: float) -> str:
 
 def _norm_type(t: str) -> str:
     t = str(t or "").upper().strip()
+    t = t.split("(", 1)[0].strip() if t.startswith("DECIMAL") else t   # DECIMAL(10,2) -> DECIMAL
     return _TYPE_ALIASES.get(t, t)
 
 
