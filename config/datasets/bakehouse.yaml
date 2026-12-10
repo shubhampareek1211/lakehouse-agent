@@ -165,7 +165,7 @@ examples:
       reference_sql: >-
         SELECT date(dateTime) AS sale_date, paymentMethod AS payment_method, count(*) AS sales_count,
         100.0 * count(*) / sum(count(*)) OVER (PARTITION BY date(dateTime)) AS share_of_day
-        FROM samples.bakehouse.sales_transactions GROUP BY 1, 2
+        FROM samples.bakehouse.sales_transactions GROUP BY date(dateTime), paymentMethod
       gold_spec:
         goal: Each payment method's daily number and share of sales
         output_name: bakehouse_daily_payment_mix

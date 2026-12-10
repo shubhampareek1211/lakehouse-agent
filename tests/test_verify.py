@@ -39,6 +39,13 @@ def test_evidence_must_read_a_prod_table():
     assert evidence_problem("") == "no evidence SQL"
 
 
+def test_dates_are_not_claims_but_numbers_next_to_them_are():
+    """bakehouse explore (12/10): 'Between May 1 and May 17, 2024, ... 15,912' was unverified because of the 17."""
+    text = ("Between May 1 and May 17, 2024, weekend revenue was 15,912; on 2024-05-17 it was 413, over 1\u201317 May "
+            "(May 1-17), the 17th of May included. In May 3 and 25 sales were refunded; you may 20 times check.")
+    assert sorted(c.value for c in claims_to_verify(text, [], "")) == [20, 25, 413, 15912]
+
+
 def test_incidental_numbers_are_not_claims():
     claims = claims_to_verify("Across 3 airports over 6 months of 2024 there were 1,234 trips.", [], "")
     assert [c.value for c in claims] == [1234]

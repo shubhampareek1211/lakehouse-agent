@@ -129,6 +129,10 @@ def test_live_checks_catch_a_changed_answer_and_a_duplicate_grain():
             return SimpleNamespace(error=None, rows=[[1]])
         if "information_schema.columns" in st:
             return SimpleNamespace(error=None, rows=[[c] for t in ds.prefer for c in t.columns] + [["x"]])
+        if st.startswith("EXPLAIN CREATE") and "paymentMethod" in st:          # what CTAS analysis said on 12/10
+            return SimpleNamespace(error=None, rows=[["Error occurred during query planning: [MISSING_AGGREGATION]"]])
+        if st.startswith("EXPLAIN CREATE"):
+            return SimpleNamespace(error=None, rows=[["== Physical Plan == AtomicReplaceTableAsSelect"]])
         if "count(DISTINCT" in st:
             return SimpleNamespace(error=None, rows=[[10, 9]])               # one duplicated grain key
         return SimpleNamespace(error=None, rows=[["Sugar Rush", "Miami", "138"]])  # not what was recorded
@@ -136,4 +140,5 @@ def test_live_checks_catch_a_changed_answer_and_a_duplicate_grain():
     bad = {name for name, ok, _ in results if not ok}
     assert "question busiest_shop: answer reproduces" in bad
     assert any(n.startswith("request daily_sales_by_franchise: reference runs") for n in bad)
+    assert "request daily_payment_mix: reference materializes as the eval does" in bad
     assert all(ok for name, ok, _ in results if name.startswith("table "))

@@ -183,8 +183,28 @@ def _months(start: date, end: date) -> int:
     return (end.year - start.year) * 12 + end.month - start.month + 1
 
 
+def _source_periods(runner: Runner, c: TimeRange, spec: RequestSpec | None, monthly: bool):
+    """(first, last, count) of the days (or month buckets) the spec's governed source tables have inside the range,
+    measured with the time column's definition (or its own name). None when that can't be measured (a prose
+    definition, a column only the build derives): then the calendar decides, as before."""
+    if spec is None:
+        return None
+    try:
+        expr = safe_expr(spec.definitions.get(c.column) or spec.definitions.get(c.column.lower()) or c.column)
+    except UnsafeFragment:
+        return None
+    day = f"CAST({expr} AS DATE)"
+    period = f"CAST(date_trunc('MONTH', {day}) AS DATE)" if monthly else day
+    for t in base_tables(spec):
+        r = runner.sql(f"SELECT min({period}), max({period}), count(DISTINCT {period}) FROM {t} "
+                       f"WHERE {day} BETWEEN DATE '{c.start}' AND DATE '{c.end}'", max_rows=1, raise_on_error=False)
+        if not getattr(r, "error", None) and r.rows and r.rows[0][0] is not None:
+            return r.rows[0][0], r.rows[0][1], int(r.rows[0][2])
+    return None
+
+
 def _time_range(runner: Runner, c: TimeRange, art: BuildArtifacts, scratch: str, out_cols: list[str],
-                grain: list[str], name: str) -> CheckResult:
+                grain: list[str], name: str, spec: RequestSpec | None = None) -> CheckResult:
     col = safe_ident(c.column)
     in_out = col in out_cols
     rel, prefix = (scratch, "") if in_out else ("src", _src(art))
@@ -195,18 +215,25 @@ def _time_range(runner: Runner, c: TimeRange, art: BuildArtifacts, scratch: str,
     details = f"{col} spans {lo} .. {hi}; required within {c.start} .. {c.end}"
     covered = True
     if within and in_out and col in [g.lower() for g in grain]:
-        # a time grain column must also COVER the range: every day (or every month, for month buckets) present
+        # a time grain column must also COVER the range: every day (or every month, for month buckets) present.
+        # When the source itself has no data for part of the range (samples.bakehouse: "May 2024", but sales run
+        # 1-17 May), every period the source has must be present instead: no build can invent the others.
         n_days = int(n_days)  # the warehouse returns strings; convert before comparing (not in the same tuple)
         monthly = int(not_first) == 0 and n_days > 1
+        unit = "month buckets" if monthly else "days"
         if monthly:
-            first = c.start.replace(day=1)
-            want = _months(c.start, c.end)
-            covered = str(lo) == str(first) and str(hi) == str(c.end.replace(day=1)) and n_days == want
-            details += f"; month buckets present: {n_days} of {want}"
+            want, want_lo, want_hi = _months(c.start, c.end), c.start.replace(day=1), c.end.replace(day=1)
         else:
-            want = (c.end - c.start).days + 1
-            covered = str(lo) == str(c.start) and str(hi) == str(c.end) and n_days == want
-            details += f"; days present: {n_days} of {want}"
+            want, want_lo, want_hi = (c.end - c.start).days + 1, c.start, c.end
+        src = _source_periods(runner, c, spec, monthly)
+        if src and src[2] < want:
+            s_lo, s_hi, have = src
+            covered = str(lo) == str(s_lo) and str(hi) == str(s_hi) and n_days == have
+            details += (f"; {unit} present: {n_days} of {have} the source has in the range (the source has no data "
+                        f"for {want - have} of the range's {want} {unit})")
+        else:
+            covered = str(lo) == str(want_lo) and str(hi) == str(want_hi) and n_days == want
+            details += f"; {unit} present: {n_days} of {want}"
         if not covered:
             details += " (the time grain must cover the whole range: missing periods)"
     return CheckResult(name=name, passed=within and covered, evidence_sql=sql, details=details)
@@ -227,7 +254,7 @@ def check_constraint(runner: Runner, c: Constraint, art: BuildArtifacts, scratch
         if isinstance(c, NotNullKept):
             return _nulls_kept(runner, art, spec, c.column, name)
         if isinstance(c, TimeRange):
-            return _time_range(runner, c, art, scratch, out_cols, spec.grain, name)
+            return _time_range(runner, c, art, scratch, out_cols, spec.grain, name, spec)
         if isinstance(c, ValueRange):
             col = safe_ident(c.column)
             rel, prefix = (scratch, "") if col in out_cols else ("src", _src(art))

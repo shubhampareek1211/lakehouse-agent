@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import sqlglot  # noqa: E402
 from sqlglot import exp  # noqa: E402
 
+import config  # noqa: E402
 from agent import datasets  # noqa: E402
 from agent.spec import RequestSpec  # noqa: E402
 from agent.verify import evidence_problem  # noqa: E402
@@ -137,6 +138,15 @@ def live_checks(ds: datasets.DatasetConfig, runner, record: bool = False) -> lis
             continue
         grain = [g for g in rq.gold_spec.get("grain", []) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", g)]
         sql = rq.reference_sql.strip().rstrip(";")
+        # The build eval materializes the reference with CREATE TABLE AS, where Spark analyzes some queries more
+        # strictly than a plain SELECT (12/10: an ordinal GROUP BY next to a window PARTITION BY on the same
+        # expression). EXPLAIN plans that statement without running it, so nothing is written.
+        plan = runner.sql(f"EXPLAIN CREATE OR REPLACE TABLE {config.CATALOG}.sandbox._check_dataset_probe AS {sql}",
+                          max_rows=5, raise_on_error=False)
+        plan_text = plan.error or " ".join(str(x) for row in (plan.rows or []) for x in row)
+        if plan.error or "Error occurred during query planning" in plan_text or "Exception" in plan_text:
+            out.append((f"request {rq.id}: reference materializes as the eval does", False, plan_text[:200]))
+            continue
         keys = ", ".join(grain) or "1"
         r = runner.sql(f"SELECT count(*), count(DISTINCT {keys}) FROM ({sql})", max_rows=1, raise_on_error=False)
         if r.error:
