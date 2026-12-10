@@ -1,6 +1,10 @@
 # Project Brief: Lakehouse Agent (working name), v2
 
-You are helping build a data engineering agent on Azure Databricks. Read this whole file before writing code. When something here conflicts with your defaults, this file wins. When something is ambiguous, ask the human instead of guessing.
+You are helping build a data engineering agent on Databricks. Read this whole file before writing code. When something here conflicts with your defaults, this file wins. When something is ambiguous, ask the human instead of guessing.
+
+> **Environment note (12/10):** this brief was written for an Azure Databricks workspace. On 12/10 the Azure for
+> Students credit ran out and the lakehouse moved to a Databricks workspace on AWS (`us-west-2`). The design is
+> unchanged; the workspace values below are placeholders, and the current ones live in `.env`.
 
 v2 changes from v1, in one line each:
 - LLMs run on Vertex AI through Google ADK, not Databricks Foundation Model APIs.
@@ -18,11 +22,11 @@ v2 changes from v1, in one line each:
 ## 0. Fill in before starting (human)
 
 ```
-# Azure Databricks
-DATABRICKS_HOST          = https://adb-7405611549562569.9.azuredatabricks.net
-WORKSPACE_REGION         = westus2    # metastore_azure_westus2 (no metastore-level storage root)
-SQL_WAREHOUSE_ID         = 0e5ec79a614dc4d7   # lakehouse-agent-wh: serverless PRO, 2X-Small, 1 cluster, auto-stop 5 min
-CATALOG                  = databrickslearning # existing workspace catalog (a new catalog would need its own storage)
+# Databricks (any cloud; Azure westus2 until 12/10, AWS us-west-2 since)
+DATABRICKS_HOST          = <workspace URL>
+WORKSPACE_REGION         = <region>
+SQL_WAREHOUSE_ID         = <warehouse id>  # serverless, 2X-Small, 1 cluster, auto-stop 5 min
+CATALOG                  = databrickslearning # on Azure an existing catalog; on AWS created by setup (default storage)
 AGENT_SP_CLIENT_ID       =            # Databricks-managed service principal: read prod, write sandbox only
 PROMOTER_SP_CLIENT_ID    =            # Databricks-managed service principal: used only by the promote step
 DEV_PIPELINE_ID          =            # created in M0
@@ -154,7 +158,7 @@ GCP Cloud Run (single service, max 1 instance)
   └── MCP server (FastMCP, mounted at /mcp, bearer token)  -> the ONLY way the agent touches Databricks
                     |                                         (also usable from Claude Desktop / other clients)
                     v  HTTPS (databricks-sdk: SQL Statement Execution API, Pipelines API, Files API)
-Azure Databricks workspace (Premium, Unity Catalog, serverless)
+Databricks workspace (Unity Catalog, serverless; on AWS since 12/10, Azure before)
   ├── <catalog>.raw          UC Volume raw.tlc with landed files (prod input; agent can read, never write)
   ├── <catalog>.bronze / silver / gold   prod, written ONLY by the prod pipeline and the promote step
   ├── <catalog>.sandbox      the agent's workspace: it can write here and nowhere else
@@ -412,17 +416,17 @@ Ops flow:
 
 ---
 
-## 8. Budget and cost rules (about $100 of Azure credit, so these are hard rules)
+## 8. Budget and cost rules (a small credit, so these are hard rules)
 
-- Azure Student subscriptions have a small core quota and can't get quota increases. Use **serverless** compute only: serverless SQL warehouse (2X-Small, auto-stop 5 minutes), serverless pipelines, serverless jobs. Never create classic clusters.
+- The credit is small (about $100 of Azure for Students credit when this was written; a Databricks trial credit since 12/10), and the Azure student subscription couldn't get quota increases. Use **serverless** compute only: serverless SQL warehouse (2X-Small, auto-stop 5 minutes), serverless pipelines, serverless jobs. Never create classic clusters.
 - Ask the human before creating any new billable resource (warehouse, endpoint, a pipeline beyond dev and prod, Cloud Run services beyond one).
-- LLM tokens bill to **GCP**, not Azure. Use Flash-tier models while developing.
+- LLM tokens bill to **GCP**, not Databricks. Use Flash-tier models while developing.
 - Track tokens and estimated cost for every LLM call (prices from env/config, not from memory). Show per-run cost in the UI and in `agent_ops.runs`. Also log warehouse seconds and pipeline update durations per run.
 - Enforce the per-run token budget and wall-clock cap in code.
 - **The public URL must not drain credits.** Live runs require `RUN_PASSCODE`, are capped at `MAX_LIVE_RUNS_PER_DAY`, and are refused when `AGENT_KILL_SWITCH=true`. Recorded runs replay for anyone, at no cost.
 - For eval runs, cache read-only discovery results keyed by a hash of (tool, args), so reruns don't re-bill the warehouse and every variant sees identical data.
 - Run a pilot eval (5 tasks, 1 repeat) and report measured cost before any full eval run.
-- Remind the human to set Azure budget alerts at $25 / $50 / $75 and to check the GCP budget alert covers this project.
+- Remind the human to set budget alerts on the Databricks side (Azure until 12/10, the Databricks account since) at $25 / $50 / $75 and to check the GCP budget alert covers this project.
 
 ---
 

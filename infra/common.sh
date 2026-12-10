@@ -17,7 +17,7 @@ DRY_RUN="${DRY_RUN:-0}"
 
 # ---------------------------------------------------------------------------------------------- names
 PROJECT_ID="${PROJECT_ID:-phonic-weaver-475017-n1}"   # deploy project (chosen 12/6; same as GOOGLE_CLOUD_PROJECT for Vertex)
-REGION="${REGION:-us-west1}"              # near the Databricks workspace (Azure westus2); Vertex uses "global"
+REGION="${REGION:-us-west1}"              # near the Databricks workspace (AWS us-west-2, Oregon, since 12/10); Vertex uses "global"
 SERVICE="${SERVICE:-lakehouse-agent}"
 AR_REPO="${AR_REPO:-lakehouse-agent}"      # Artifact Registry docker repository
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE}"

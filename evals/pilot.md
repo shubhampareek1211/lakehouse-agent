@@ -1,5 +1,8 @@
 # Eval pilot: commands, cost drivers, how to read the results
 
+> Historical record: written for the Azure Databricks workspace used until 12/10. Since then the lakehouse runs
+> on a Databricks workspace on AWS; "Azure" below means that earlier workspace.
+
 Brief §8: run a 5-task, 1-epoch pilot and report its measured cost before any full eval run. Everything below runs
 from the repo root with the real `.env` (agent service principal, warehouse, Vertex project, MCP_TOKEN). The harness
 never promotes: build and ops runs stop at `awaiting_approval` and stay there (reject them from History, or leave

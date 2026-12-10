@@ -7,8 +7,10 @@
 #
 # Checks: /health; front page (sets a session cookie) and static files; unknown stream purpose -> 400 and approve on
 # a malformed run id -> 404 (both rejected before any Databricks call); /mcp without or with a wrong token -> 401;
-# /mcp with MCP_TOKEN lists tools; replay of the newest recorded run. There are no passcodes (12/8). Tokens come
-# from .env through a pipe (curl -H @- / --data @-), never as arguments or output.
+# /mcp with MCP_TOKEN lists tools; /health?deep=1 (the app can reach Databricks: 503 means the warehouse is down,
+# e.g. a stopped trial or billing); replay of the newest recorded run (SKIP on an empty History, e.g. a new
+# workspace: make one run, then rerun). There are no passcodes (12/8). Tokens come from .env through a pipe
+# (curl -H @- / --data @-), never as arguments or output.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 LIVE=0
@@ -24,10 +26,12 @@ log "Smoke test $URL"
 FAILS=0
 OUT="$(mktemp)"; trap 'rm -f "$OUT"' EXIT   # response bodies only (no secrets are ever sent back)
 
+CODE=""   # HTTP status of the last check
 check() {  # check NAME EXPECTED_CODES CURL_ARGS... ; body lands in $OUT
   local name="$1" want="$2"; shift 2
   local code
   code="$(curl -sS -o "$OUT" -w '%{http_code}' --max-time 60 "$@" || true)"
+  CODE="$code"
   if [[ " $want " == *" $code "* ]]; then
     log "PASS $name ($code)"
   else
@@ -64,15 +68,28 @@ else
   log "SKIP /mcp with token (MCP_TOKEN not in .env)"
 fi
 
+# --- Databricks reachable: SELECT 1 on the warehouse (wakes it briefly)
+code="$(curl -sS -o "$OUT" -w '%{http_code}' --max-time 90 "$URL/health?deep=1" || true)"
+case "$code" in
+  200) log "PASS databricks reachable (deep health 200)" ;;
+  404) log "SKIP databricks reachable (this revision has no /health?deep=1)" ;;
+  503) log "FAIL databricks unavailable (503): $(json_field 'd.get("detail", d)' 2>/dev/null || head -c 300 "$OUT")"
+       FAILS=$((FAILS + 1)) ;;
+  *)   log "FAIL deep health (got $code): $(head -c 300 "$OUT")"; FAILS=$((FAILS + 1)) ;;
+esac
+
 # --- replay: public, reads agent_ops (warehouse)
 check "history (replay list)" "200" "$URL/api/runs?limit=5"
+HISTORY_CODE="$CODE"
 RUN_ID="$(json_field 'd[0]["run_id"] if d else ""' 2>/dev/null || true)"
 if [[ -n "$RUN_ID" ]]; then
   check "replay run $RUN_ID" "200" "$URL/api/runs/$RUN_ID"
   log "     events in replay: $(json_field 'len(d.get("events", []))' 2>/dev/null || echo '?')"
   check "run page $RUN_ID" "200" "$URL/runs/$RUN_ID"
+elif [[ "$HISTORY_CODE" == 200 ]]; then
+  log "SKIP replay: History is empty (new workspace: make one run, then rerun)"
 else
-  log "FAIL no recorded run to replay"; FAILS=$((FAILS + 1))
+  log "SKIP replay: History could not be read (see the failure above)"
 fi
 
 # --- live (billable, opt-in): one explore run end to end (Vertex + loopback MCP + Databricks)

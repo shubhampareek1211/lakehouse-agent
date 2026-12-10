@@ -49,7 +49,7 @@ and **History** holds every recorded run, which you can replay for free.
    is applied to the dev pipeline and checked there. Select **Review the fix**, then **Approve the dev fix**.
    Nothing in prod changes; a finding is saved for the next investigation.
 4. Select **Reset dev data** when you finish. All visitors share one dev pipeline, so if a drill is already
-   running, wait for it, or replay a finished one from History (filter Ops, status Resolved).
+   running, wait for it, or replay a finished one from History (filter Ops).
 
 ## How it works
 
@@ -57,7 +57,7 @@ and **History** holds every recorded run, which you can replay for free.
 Browser ── FastAPI on Cloud Run (SSE streams, sessions) ── agents (Gemini 3.5 Flash via Google ADK)
                                                               │  tools only through our own MCP server (/mcp)
                                                               ▼
-                       Azure Databricks: SQL warehouse, Unity Catalog, Lakeflow pipelines (dev and prod)
+                       Databricks (serverless): SQL warehouse, Unity Catalog, Lakeflow pipelines (dev and prod)
 ```
 
 - **Build loop** (`agent/orchestrator.py`): spec, then the builder, fast checks and the critic (up to 3 rounds),
@@ -71,6 +71,9 @@ Browser ── FastAPI on Cloud Run (SSE streams, sessions) ── agents (Gemin
 - **State** is append-only in `agent_ops` (runs, events, artifacts, checks, session actions). A run can resume after a
   restart. Approvals live in `governance.approvals`, which only `promoter-sp` can write.
 - **Critic:** Gemini 3.1 Pro for builds (DeepSeek V4.1 Flash as the fallback) and DeepSeek for ops, through LiteLLM.
+- **Where it runs:** the app on Cloud Run (`us-west1`), the models on Vertex AI, and the lakehouse in a Databricks
+  workspace on AWS (`us-west-2`, serverless only). Nothing in the code is tied to one cloud: the workspace comes from
+  `.env`, and `scripts/bootstrap_workspace.py` sets up a new one end to end (`docs/DEPLOY.md`).
 
 ## Concepts (and where to find them)
 
@@ -86,6 +89,8 @@ Browser ── FastAPI on Cloud Run (SSE streams, sessions) ── agents (Gemin
 ## Results
 
 Full tables and caveats: [`evals/results.md`](evals/results.md). Logs: `logs/after_tools/` (3 epochs per task).
+These numbers were measured on the earlier Azure Databricks workspace, before the move to AWS on 12/10. The data is
+identical (bronze 20,332,093 and silver 20,010,190 rows in both), but the evals have not been re-run on AWS yet.
 
 | Kind | Tasks | Runs | pass@1 (±1/√n) | pass^3 | Notes |
 |---|---|---|---|---|---|
@@ -118,12 +123,17 @@ Full tables and caveats: [`evals/results.md`](evals/results.md). Logs: `logs/aft
 - **The token budget is checked between phases**, so one phase can overshoot it. Runs are limited to 3 rounds and
   15 minutes.
 - **One dev pipeline is shared** by every visitor.
+- **The Databricks workspace is a trial.** The project started on Azure Databricks; on 12/10 the Azure for Students
+  credit ran out and the lakehouse moved to a Databricks trial workspace on AWS (about 14 days or $400 of credit, so
+  it ends around 12/24). Runs, approvals and promotions from before the move were not carried over, so History
+  starts on 12/10. If Databricks is unreachable, the pages still load and data requests return 503 with a plain
+  message.
 
 ## Data
 
 NYC TLC yellow taxi trip records, January to June 2024, and the taxi zone lookup
-(https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page). `scripts/ingest_tlc.py` downloads the Parquet files
-and uploads them to Unity Catalog volumes. Lakeflow pipelines (`pipelines/`) build bronze (raw files with schema
+(https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page): 20,332,093 trips in bronze, 20,010,190 in silver.
+`scripts/ingest_tlc.py` downloads the Parquet files and uploads them to Unity Catalog volumes. Lakeflow pipelines (`pipelines/`) build bronze (raw files with schema
 evolution), silver (typed, joined to zones, with expectations) and gold. The dev pipeline reads one month in
 `sandbox`, where faults are planted.
 
@@ -132,7 +142,8 @@ evolution), silver (typed, joined to zones, with expectations) and gold. The dev
 ```bash
 uv sync
 cp .env.example .env               # Databricks host, warehouse, service principals, GCP project (see docs/DEPLOY.md)
-uv run pytest -q                   # 485 offline tests (DuckDB stands in for the warehouse)
+uv run scripts/bootstrap_workspace.py --profile <cli-profile> --download-dir ../tlc_download  # plan; --yes runs it
+uv run pytest -q                   # 537 offline tests (DuckDB stands in for the warehouse)
 PORT=8091 uv run app.py            # the app and the MCP server at http://localhost:8091
 uv run inspect eval evals/task.py@build --epochs 3    # also @explore, @ops, @redteam, @spec (billable)
 uv run python evals/report.py logs/after_tools        # the results tables

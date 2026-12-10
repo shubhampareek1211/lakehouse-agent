@@ -25,7 +25,9 @@ API:    POST /api/spec                 extract a typed spec from a request
         GET  /api/ops/run              SSE: an ops investigation (stream ticket, purpose "ops")
         POST /api/ops/runs/{id}/approve | /reject   ops decision: resolved in dev, nothing to prod
         GET  /api/session, POST /api/session/new   this session's timeline and resume link; start a new session
+        GET  /health, /health?deep=1   the process is up; deep also runs SELECT 1 on the warehouse (200 or 503)
 Run states move only along agent.context.TRANSITIONS; a request that doesn't fit the current state gets 409.
+When Databricks can't be reached, the endpoints that read agent_ops answer 503 with DATABRICKS_DOWN, not a 500.
 """
 import asyncio
 import hashlib
@@ -38,6 +40,7 @@ import secrets
 import sys
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -173,10 +176,12 @@ def _check_live() -> None:
     _check_kill_switch()
     from mcp_server.databricks_client import client
     a = config.AGENT_OPS
-    n = client().scalar(
-        f"SELECT (SELECT count(*) FROM {a}.runs WHERE status IN ('created', 'building', 'promoting', 'rolled_back') "
-        f"AND ts >= current_date() AND coalesce(get_json_object(payload, '$.session_id'), '') <> 'eval') "
-        f"+ (SELECT count(*) FROM {a}.injected_faults WHERE ts >= current_date())") or 0
+    with _databricks_guard("daily budget"):
+        n = client().scalar(
+            f"SELECT (SELECT count(*) FROM {a}.runs "
+            f"WHERE status IN ('created', 'building', 'promoting', 'rolled_back') "
+            f"AND ts >= current_date() AND coalesce(get_json_object(payload, '$.session_id'), '') <> 'eval') "
+            f"+ (SELECT count(*) FROM {a}.injected_faults WHERE ts >= current_date())") or 0
     if int(n) >= config.MAX_LIVE_RUNS_PER_DAY:
         raise HTTPException(429, f"Today's limit of {config.MAX_LIVE_RUNS_PER_DAY} live actions is reached. "
                                  f"Replay a recorded run from History, or come back tomorrow.")
@@ -553,6 +558,40 @@ _cache: "OrderedDict[str, tuple[int, float, int, object]]" = OrderedDict()
 RUN_ID = re.compile(r"[a-z]+_\d{4}_\d{6}_[0-9a-f]{6}")
 
 
+# Databricks unavailable (the warehouse's plan lapsed or its owner stopped it, a quota, the network): the endpoints that
+# read agent_ops answer 503 with one plain message instead of an unhandled 500, and log one warning line. Only
+# Databricks/warehouse/network errors are mapped; any other exception is a bug and still surfaces as a 500.
+DATABRICKS_DOWN = ("Databricks is unavailable right now (the SQL warehouse can't be reached). "
+                   "Your runs are safe; try again in a few minutes.")
+
+
+def _databricks_errors() -> tuple[type[BaseException], ...]:
+    from databricks.sdk.errors import DatabricksError
+    from requests.exceptions import RequestException
+
+    from mcp_server.databricks_client import SqlError
+    return DatabricksError, SqlError, RequestException, ConnectionError, TimeoutError
+
+
+def _short_reason(e: BaseException, n: int = 160) -> str:
+    """One line for logs and /health?deep=1: hosts and URLs dropped (credentials never appear in these errors)."""
+    msg = re.sub(r"https?://\S+|host='[^']*'", "<host>", str(e) or type(e).__name__)
+    return " ".join(msg.split())[:n]
+
+
+@contextmanager
+def _databricks_guard(what: str):
+    """Wrap a Databricks read (sync code or an awaited thread): its Databricks failure becomes 503 DATABRICKS_DOWN.
+    HTTPExceptions (404, 429, ...) pass through unchanged."""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except _databricks_errors() as e:
+        log.warning("%s: Databricks unavailable (%s: %s)", what, type(e).__name__, _short_reason(e))
+        raise HTTPException(503, DATABRICKS_DOWN) from None
+
+
 def _cached(key: str, compute, fresh_s: float = 0):
     """`fresh_s`: serve a hit younger than this even if the app wrote since (a live run writes all the time)."""
     from mcp_server.databricks_client import write_generation
@@ -593,14 +632,16 @@ async def api_runs(request: Request, limit: int = 50, before: str | None = None,
     q = (q or "").strip()[:100] or None
     session = _sid(request) if mine else None
     key = f"runs:{limit}:{before}:{mode}:{status}:{q}:{session}"
-    return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q, session))
+    with _databricks_guard("history"):
+        return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q, session))
 
 
 @app.get("/api/runs/{run_id}")
 async def api_run(run_id: str):
     if not RUN_ID.fullmatch(run_id):
         raise HTTPException(404, "run not found")
-    record = dict(await asyncio.to_thread(_cached, f"run:{run_id}", lambda: _run_record(run_id)))
+    with _databricks_guard("run record"):
+        record = dict(await asyncio.to_thread(_cached, f"run:{run_id}", lambda: _run_record(run_id)))
     live = _live_for(run_id)
     record["live"] = live.view() if live else None
     return record
@@ -709,7 +750,8 @@ HOME_FRESH_S = 30  # the home summary may lag a live run by this much; the live 
 @app.get("/api/home")
 async def api_home(request: Request):
     sid = _sid(request)
-    view = dict(await asyncio.to_thread(_cached, f"home:{sid}", lambda: _home(sid), HOME_FRESH_S))
+    with _databricks_guard("home"):
+        view = dict(await asyncio.to_thread(_cached, f"home:{sid}", lambda: _home(sid), HOME_FRESH_S))
     _prune_streams()
     view["live"] = next((v.view() for v in reversed(_streams.values()) if not v.done and v.session_id == sid), None)
     return view
@@ -938,9 +980,37 @@ async def api_ops_reject(run_id: str, body: Decision, request: Request):
     return out
 
 
+DEEP_HEALTH_TTL_S = 30      # success and failure are both cached: a monitor can't keep the warehouse awake or hammer it
+DEEP_HEALTH_TIMEOUT_S = 25  # waking a stopped serverless warehouse can take most of this
+_deep_health: dict = {}
+
+
+def _probe_databricks() -> tuple[int, dict]:
+    """SELECT 1 as agent-sp (the app's own identity). Any failure, even missing credentials, means "unavailable"."""
+    now = time.monotonic()
+    hit = _deep_health.get("probe")
+    if hit and now - hit[0] < DEEP_HEALTH_TTL_S:
+        return hit[1]
+    from mcp_server.databricks_client import client
+    try:
+        client().sql("SELECT 1", max_rows=1, timeout_s=DEEP_HEALTH_TIMEOUT_S)
+        value = (200, {"status": "ok", "databricks": "ok"})
+    except Exception as e:
+        reason = f"{type(e).__name__}: {_short_reason(e)}"
+        log.warning("deep health: Databricks unavailable (%s)", reason)
+        value = (503, {"status": "degraded", "databricks": "unavailable", "detail": reason})
+    _deep_health["probe"] = (now, value)
+    return value
+
+
 @app.get("/health")  # Cloud Run reserves paths ending in "z" (Pulse learned this with /healthz)
-async def health() -> dict:
-    return {"ok": True}
+async def health(deep: bool = False):
+    """Plain: the process is up (no Databricks call; Cloud Run's probe). deep=1: also SELECT 1 on the warehouse, so a
+    monitor or the smoke test can tell "app up, Databricks down" apart. It wakes the warehouse; cached 30 s."""
+    if not deep:
+        return {"ok": True}
+    status, body = await asyncio.to_thread(_probe_databricks)
+    return JSONResponse(body, status_code=status)
 
 
 if __name__ == "__main__":

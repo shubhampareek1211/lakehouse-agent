@@ -1,6 +1,6 @@
-"""Create the project's schemas, volumes, workspace folders and agent_ops tables (idempotent).
+"""Create the project's catalog, schemas, volumes, workspace folders and agent_ops tables (idempotent).
 
-  uv run scripts/setup_catalog.py                 # schemas, volumes, folders, agent_ops tables + views
+  uv run scripts/setup_catalog.py                 # catalog (if missing), schemas, volumes, folders, agent_ops tables
   uv run scripts/setup_catalog.py --grants        # Unity Catalog grants for the two service principals
 
 Runs as the human admin profile. Grants are a separate step because they change who can write what:
@@ -54,7 +54,51 @@ FOLDERS = [f"{root}/{sub}" for root in (config.DEV_ROOT, config.PROD_ROOT)
            for sub in ("bronze", "silver", "gold", "analyst")]
 
 
+def create_catalog(w, catalog: str | None = None) -> str:
+    """Create the project catalog if it doesn't exist (a fresh workspace has only its default catalog)."""
+    catalog = catalog or C
+    try:
+        w.catalogs.get(catalog)
+        print(f"  ok  catalog {catalog} exists")
+        return "exists"
+    except Exception:
+        pass
+    try:
+        run_sql(w, f"CREATE CATALOG IF NOT EXISTS {catalog} COMMENT 'Lakehouse Agent project catalog'")
+    except Exception as e:
+        raise SystemExit(f"cannot create catalog {catalog}: {str(e)[:300]}\n  If this workspace doesn't allow new "
+                         f"catalogs, use its default one: rerun scripts/bootstrap_workspace.py with --from env "
+                         f"--catalog workspace (or set CATALOG=workspace in .env).") from e
+    return "created"
+
+
+WAREHOUSE = {"cluster_size": "2X-Small", "auto_stop_mins": 5, "min_num_clusters": 1, "max_num_clusters": 1}
+
+
+def configure_warehouse(w, warehouse_id: str | None = None) -> str:
+    """Size the project warehouse for this app: serverless 2X-Small, one cluster, auto-stop after 5 idle minutes.
+    warehouses.edit resets every field it isn't given, so the existing ones are passed through."""
+    from databricks.sdk.service.sql import EditWarehouseRequestWarehouseType
+    wid = warehouse_id or config.WAREHOUSE_ID
+    wh = w.warehouses.get(wid)
+    current = {k: getattr(wh, k, None) for k in WAREHOUSE}
+    if current == WAREHOUSE and wh.enable_serverless_compute:
+        print(f"  ok  warehouse {wh.name} already {WAREHOUSE['cluster_size']}, auto-stop {WAREHOUSE['auto_stop_mins']} min")
+        return "unchanged"
+    # Serverless needs the PRO type; any other existing setting is kept as it is.
+    wtype = EditWarehouseRequestWarehouseType.PRO
+    keep = {k: getattr(wh, k, None) for k in ("spot_instance_policy", "channel", "tags", "enable_photon",
+                                               "instance_profile_arn", "statement_timeout")}
+    w.warehouses.edit(wid, name=wh.name, enable_serverless_compute=True, warehouse_type=wtype,
+                      **{k: v for k, v in keep.items() if v is not None}, **WAREHOUSE)
+    print(f"  ok  warehouse {wh.name}: {current['cluster_size']} -> {WAREHOUSE['cluster_size']}, auto-stop "
+          f"{current['auto_stop_mins']} -> {WAREHOUSE['auto_stop_mins']} min, 1 cluster, serverless")
+    return "resized"
+
+
 def setup(w) -> None:
+    print(f"Catalog {C}")
+    create_catalog(w)
     print(f"Schemas in {C}")
     for s, comment in SCHEMAS.items():
         run_sql(w, f"CREATE SCHEMA IF NOT EXISTS {C}.{s} COMMENT '{comment}'")

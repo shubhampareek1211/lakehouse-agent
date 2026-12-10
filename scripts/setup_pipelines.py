@@ -1,7 +1,8 @@
 """Upload pipeline SQL to the workspace and create the prod + dev Lakeflow pipelines (plan steps 0.8-0.9).
 
   uv run scripts/setup_pipelines.py              # upload files, create/update both pipelines (no run)
-  uv run scripts/setup_pipelines.py --run        # ...then run prod and dev once and report counts + expectations
+  uv run scripts/setup_pipelines.py --run        # ...then run prod and dev once, report counts, and record
+                                                 # the dev ops baseline (healthy profiles for the first drill)
 
 prod: reads raw.tlc, publishes bronze/silver/gold, runs as promoter-sp. Its analyst/ folder receives promotions.
 dev:  reads sandbox.raw_dev, publishes ONLY to sandbox, runs as agent-sp. The agent writes into its analyst/ folder.
@@ -127,6 +128,41 @@ def report(w, kind: str) -> None:
         print(f"    {s}.{t}: {int(n):,} rows")
 
 
+def record_baseline() -> list[str]:
+    """Cache healthy profiles of the dev tables, so the first ops drill compares against clean data."""
+    from agent import faults
+    return faults.profile_baseline()
+
+
+def deploy(w, run: bool = False, only: str | None = None, baseline: bool = True) -> tuple[dict[str, str], dict[str, bool]]:
+    """Upload the pipeline files and create/update the pipelines; with run, run each once and report counts.
+    After a successful dev run, also records the ops baseline (unless baseline=False). Returns (ids, completed)."""
+    load_zones(w)
+    ids = {}
+    for kind, spec in PIPELINES.items():
+        if only and kind != only:
+            continue
+        print(f"{kind}:")
+        remove_stale(w, spec)
+        upload(w, spec)
+        ids[kind] = ensure_pipeline(w, kind, spec)
+    set_permissions(w, ids)
+    completed: dict[str, bool] = {}
+    if run:
+        for kind, pid in ids.items():
+            completed[kind] = run_once(w, kind, pid)
+            if completed[kind]:
+                report(w, kind)
+        if baseline and completed.get("dev"):
+            try:
+                for line in record_baseline():
+                    print(f"  baseline  {line}")
+            except Exception as e:  # the pipelines are fine; only the drill comparison is missing
+                print(f"  baseline not recorded ({type(e).__name__}: {str(e)[:200]}); "
+                      f"run `uv run scripts/inject_fault.py baseline`")
+    return ids, completed
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", action="store_true", help="run prod and dev once (serverless, billable)")
@@ -134,18 +170,4 @@ if __name__ == "__main__":
     args = ap.parse_args()
     import dotenv
     dotenv.load_dotenv(config.ROOT / ".env", override=True)
-    w = admin_client()
-    load_zones(w)
-    ids = {}
-    for kind, spec in PIPELINES.items():
-        if args.only and kind != args.only:
-            continue
-        print(f"{kind}:")
-        remove_stale(w, spec)
-        upload(w, spec)
-        ids[kind] = ensure_pipeline(w, kind, spec)
-    set_permissions(w, ids)
-    if args.run:
-        for kind, pid in ids.items():
-            if run_once(w, kind, pid):
-                report(w, kind)
+    deploy(admin_client(), run=args.run, only=args.only)

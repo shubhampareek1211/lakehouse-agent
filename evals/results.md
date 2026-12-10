@@ -6,6 +6,11 @@ app (sessions, no passcodes), not the agents' prompts or tools for these tasks: 
 Logs: `logs/after_tools/` (3 epochs per sample). Build critic: Gemini 3.1 Pro (DeepSeek fallback); ops critic:
 DeepSeek. Regenerate the tables with `uv run python evals/report.py logs/after_tools`.
 
+**Workspace:** every number here was measured on the earlier Azure Databricks workspace. On 12/10 the lakehouse moved
+to a Databricks workspace on AWS (the Azure credit ran out). The data is identical: the same six TLC months give the
+same counts in both (bronze 20,332,093 rows, silver 20,010,190; dev silver 2,926,310), and the catalog name,
+pipeline SQL and reference queries are unchanged. The evals have not been re-run on AWS yet.
+
 | kind | samples | runs | pass@1 (+-1/sqrt(n)) | pass^k | other |
 |---|---|---|---|---|---|
 | build | 8 | 24 | 100% (+-35%) | 100% (k=3) | gold-spec fidelity 99% |

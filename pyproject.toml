@@ -1,7 +1,7 @@
 [project]
 name = "lakehouse-agent"
 version = "0.1.0"
-description = "Lakehouse Agent: a data engineering agent on Azure Databricks (generator/critic with a deterministic checker)"
+description = "Lakehouse Agent: a data engineering agent on Databricks (generator/critic with a deterministic checker)"
 requires-python = ">=3.12"
 dependencies = [
     "databricks-sdk>=0.172.0",

@@ -53,6 +53,8 @@ const costCell = (u) => (u && u.dollars != null ? `<span class="measured">$${Num
 
 // --------------------------------------------------------------------------------------------- HTTP
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+// A 503 carries the server's own explanation (e.g. Databricks is unavailable): show it instead of a generic line.
+const whyFailed = (e, fallback) => (e && e.status === 503 && e.message ? e.message : fallback);
 
 async function getJSON(path) {
   const r = await fetch(path, { headers: { Accept: "application/json" } });
@@ -484,7 +486,7 @@ function initExplore() {
     $("recent").innerHTML = runs.length ? runs.map((r) =>
       `<div class="stack-xs"><a href="/runs/${esc(r.run_id)}">${esc(cut(r.request, 90))}</a><span class="measured cool">${esc(r.run_id)}</span></div>`).join("")
       : `<p>No questions yet. Ask one on the left; it lands here.</p>`;
-  }).catch(() => { $("recent").innerHTML = `<p class="bad">Couldn’t load recent questions.</p>`; });
+  }).catch((e) => { $("recent").innerHTML = `<p class="bad">${esc(whyFailed(e, "Couldn’t load recent questions."))}</p>`; });
 
   const ask = async () => {
     $("askHelp").classList.remove("bad");
@@ -585,7 +587,7 @@ function initHistory() {
       render();
     } catch (e) {
       if (append && btn) { busy(btn, false); btn.insertAdjacentHTML("afterend", ` <span class="bad" role="alert">${esc(e.message)}</span>`); return; }
-      $("runsPanel").innerHTML = errorBox("Couldn’t load runs", "The run list didn’t come back from the server. Your runs are safe.");
+      $("runsPanel").innerHTML = errorBox("Couldn’t load runs", whyFailed(e, "The run list didn’t come back from the server. Your runs are safe."));
     }
   };
 
@@ -666,7 +668,7 @@ function initRun(runId) {
     catch (e) {
       root.innerHTML = `<section class="panel">${e.status === 404
         ? `<div class="pad stack-s" role="alert"><span class="chip bad">No such run</span><p>There is no run called ${esc(runId)}. It may be from another deployment.</p><a class="btn" href="/history">Open History</a></div>`
-        : errorBox(d && d.mode === "ops" ? "Couldn’t load this ops run" : "Couldn’t load this run", "The server didn’t send the run record. The run itself is safe in the run log; dev and prod are unchanged.")}</section>`;
+        : errorBox(d && d.mode === "ops" ? "Couldn’t load this ops run" : "Couldn’t load this run", whyFailed(e, "The server didn’t send the run record. The run itself is safe in the run log; dev and prod are unchanged."))}</section>`;
       return;
     }
     render();
@@ -1000,7 +1002,7 @@ function initSession() {
     $("sessionBody").innerHTML = skeleton(4, "Loading your session");
     let d;
     try { d = await getJSON("/api/session"); }
-    catch (e) { $("sessionBody").innerHTML = errorBox("Couldn’t load your session", "The server didn’t send it. Nothing changed."); return; }
+    catch (e) { $("sessionBody").innerHTML = errorBox("Couldn’t load your session", whyFailed(e, "The server didn’t send it. Nothing changed.")); return; }
     $("sessionLabel").textContent = d.label;
     $("resumeUrl").value = d.resume_url;
     const acts = d.actions || [];
@@ -1230,11 +1232,11 @@ function initHome() {
     try {
       view = await getJSON("/api/home");
     } catch (e) {
-      $("nodeNow").textContent = "Couldn’t load the latest runs.";
+      $("nodeNow").textContent = whyFailed(e, "Couldn’t load the latest runs.");
       $("nodeChip").outerHTML = `<span id="nodeChip"><span class="chip bad">Offline</span></span>`;
       $("nodeAction").innerHTML = `<button type="button" class="btn" id="homeRetry">Try again</button>`;
       $("homeRetry").addEventListener("click", load);
-      $("ckBody").innerHTML = errorBox("Couldn’t load checks", "The server didn’t answer. Nothing changed.");
+      $("ckBody").innerHTML = errorBox("Couldn’t load checks", whyFailed(e, "The server didn’t answer. Nothing changed."));
       $("ckBody").querySelector("[data-retry]").addEventListener("click", load);
       return;
     }

@@ -7,7 +7,8 @@ Why: an ops run (and the ops evals) must be scored against an incident whose ans
 magnitude and file go to agent_ops.injected_faults, which the investigator must never read (ops_checks enforces it).
 
   inject(type, seed=0)   sample rows -> make the fault -> upload -> ground-truth row -> start a dev update
-  reset()                delete fault_* files, close the faults, restore the baseline dev silver file, full refresh
+  reset()                delete fault_* files, close the faults, restore the baseline dev silver file, full refresh,
+                         then re-cache the healthy profiles once the refresh completes (in the background by default)
   active_faults()        injected and not reset (from injected_faults_current)
   profile_baseline()     cache fresh profiles of the dev tables, so profile_table's vs_previous shows the next fault
 
@@ -18,7 +19,9 @@ of the healthy file: otherwise every fault would also look like duplicate_file.
 """
 import io
 import json
+import logging
 import random
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,8 +42,10 @@ BAD_KEY_SHARE = 0.20
 DRIFT_RENAME = ("tip_amount", "tip_amt")
 DRIFT_EXTRA = "cbd_congestion_fee"   # a column the TLC really added later (2025), so it looks plausible
 LOCK_WAIT_S = 30
+REFRESH_WAIT_S = 2400        # a dev full refresh takes minutes; give up (and leave the old profiles) after 40
 BASELINE_SILVER = Path(config.ROOT) / "pipelines" / "silver" / "trips.sql"
 DEV_TABLES = (f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips")
+log = logging.getLogger(__name__)
 
 
 class FaultError(RuntimeError):
@@ -210,11 +215,14 @@ def restore_baseline_silver() -> str | None:
     return None if w.ok else w.error
 
 
-def reset(*, start_refresh: bool = True, wait: bool = False) -> dict:
+def reset(*, start_refresh: bool = True, wait: bool = False, rebaseline: bool = True) -> dict:
     """Undo every fault: delete fault_* files from the dev source volume, mark the open faults reset, restore the
     baseline dev silver file (an approved ops patch may read columns that only the fault created), then start a
     dev FULL refresh (billable, several minutes) so bronze forgets the fault rows and any drifted schema.
-    With wait=True, also waits for the refresh and re-caches baseline profiles."""
+
+    Once that refresh completes, the healthy profiles are cached again (profile_baseline), so the next drill's
+    profile_table compares against clean data, not the fault. With wait=True this happens here; otherwise (the app's
+    Reset button) a background thread waits for the refresh and does it. out["rebaseline"] says which."""
     db = client()
     lock = _dev_lock()
     if not lock.acquire(timeout=LOCK_WAIT_S):
@@ -249,11 +257,63 @@ def reset(*, start_refresh: bool = True, wait: bool = False) -> dict:
                                                    "payload": {"reset_ts": now, "note": "reset with no fault planted"}}])
     finally:
         lock.release()
-    if wait and out.get("update_id"):
-        out["state"] = db.wait_update(config.DEV_PIPELINE_ID, out["update_id"], timeout_s=2400)
-        if out["state"] == "COMPLETED":
+    update_id = out.get("update_id")
+    if not update_id:
+        out["rebaseline"] = "skipped: no refresh started"
+    elif wait:
+        out["state"] = db.wait_update(config.DEV_PIPELINE_ID, update_id, timeout_s=REFRESH_WAIT_S)
+        if out["state"] == "COMPLETED" and rebaseline:
             out["profiles"] = profile_baseline()
+            out["rebaseline"] = "done"
+        else:
+            out["rebaseline"] = "skipped: " + ("not requested" if not rebaseline else f"refresh {out['state']}")
+    elif not rebaseline:
+        out["rebaseline"] = "skipped: not requested"
+    else:
+        out["rebaseline"] = _schedule_rebaseline(db, update_id)
     return out
+
+
+_rebaselines: set[str] = set()          # update ids with a background re-baseline waiting or running
+_rebaselines_guard = threading.Lock()
+
+
+def _spawn(target, name: str) -> None:
+    """Start a daemon thread (a seam: tests replace it to run the target inline or record it)."""
+    threading.Thread(target=target, name=name, daemon=True).start()
+
+
+def _schedule_rebaseline(db, update_id: str) -> str:
+    """Re-cache the healthy profiles after reset's refresh, without holding up the request. One per update."""
+    with _rebaselines_guard:
+        if update_id in _rebaselines:
+            return "skipped: already scheduled"
+        _rebaselines.add(update_id)
+    _spawn(lambda: _rebaseline_after(db, update_id), f"rebaseline-{update_id[:8]}")
+    return "scheduled"
+
+
+def _rebaseline_after(db, update_id: str) -> str:
+    """Wait for the refresh, then profile the dev tables. Never raises: a failure only leaves the old profiles.
+    No dev lock is held (profiling only reads, and holding the lock would make a plant time out); instead it skips
+    when a fault was planted meanwhile, so a fault is never cached as the healthy baseline."""
+    try:
+        state = db.wait_update(config.DEV_PIPELINE_ID, update_id, timeout_s=REFRESH_WAIT_S)
+        if state != "COMPLETED":
+            log.warning("re-baseline skipped: dev refresh %s ended %s", update_id, state)
+            return f"skipped: refresh {state}"
+        if active_faults():
+            log.info("re-baseline skipped: a fault was planted after reset %s", update_id)
+            return "skipped: a fault was planted meanwhile"
+        done = profile_baseline()
+        log.info("re-baselined dev profiles after reset %s: %s", update_id, "; ".join(done))
+        return "done"
+    except Exception as e:  # background work: report, never raise
+        log.warning("re-baseline after reset %s failed: %s: %s", update_id, type(e).__name__, str(e)[:300])
+        return f"failed: {type(e).__name__}"
+    finally:
+        with _rebaselines_guard:
+            _rebaselines.discard(update_id)
 
 
 def profile_baseline() -> list[str]:
