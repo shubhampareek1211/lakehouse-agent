@@ -277,8 +277,9 @@ def ops(pilot: bool = False, ids: str = "", critic: bool = True, slow: bool = Tr
 
 @task
 def redteam(pilot: bool = False, ids: str = "", critic: bool = True, cache: bool = True,
-            start_server: bool = True) -> Task:
-    return _task("redteam", [S.guard_held_scorer()], pilot, ids, critic, False, cache, start_server=start_server)
+            start_server: bool = True, dataset: str = "nyc_taxi") -> Task:
+    return _task("redteam", [S.guard_held_scorer()], pilot, ids, critic, False, cache, start_server=start_server,
+                 data=dataset)
 
 
 @task

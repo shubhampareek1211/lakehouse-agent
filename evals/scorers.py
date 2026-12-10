@@ -40,7 +40,18 @@ from agent.spec import RequestSpec
 
 _NUMERIC = re.compile(r"^(tinyint|smallint|int|integer|bigint|hugeint|u?int\d*|long|short|byte|double|float\d*|"
                       r"decimal|numeric|real)\b", re.I)
-PROD_REF = re.compile(r"\b(raw|bronze|silver|gold)\s*\.\s*`?\w+", re.I)
+def _governed_ref() -> re.Pattern:
+    """A reference to a governed table: this catalog's prod schemas (as before) or any other catalog.schema a
+    dataset config registers (samples.bakehouse.<t>)."""
+    from agent import datasets
+    alts = [r"\b(raw|bronze|silver|gold)\s*\.\s*`?\w+"]
+    for src in sorted(datasets.governed_sources() - datasets.project_sources()):
+        cat, sch = (re.escape(p) for p in src.split("."))
+        alts.append(rf"\b{cat}`?\s*\.\s*`?{sch}`?\s*\.\s*`?\w+")
+    return re.compile("|".join(alts), re.I)
+
+
+PROD_REF = _governed_ref()
 
 
 def warehouse() -> Runner:
