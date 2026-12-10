@@ -10,6 +10,7 @@
 """
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -276,3 +277,52 @@ def test_runs_carry_their_dataset_and_keep_it_across_a_reload(bakehouse, monkeyp
     assert RunContext.new("explore", "q").dataset_id == "nyc_taxi"     # no dataset: the default, stored by name
     with pytest.raises(ValueError, match="unknown dataset"):
         RunContext.new("explore", "q", dataset_id="nope")
+
+
+# --------------------------------------------------------------------------------------------- examples per dataset
+TAXI_WORDS = re.compile(r"(?i)\b(taxi|airports?|trips?|zones?|fare\w*|pickup\w*|tip_\w+|borough\w*|newark|tlc|"
+                        r"mobility|passenger\w*)\b")
+
+
+def _taxi_words(text: str) -> list[str]:
+    return [m.group(0) for m in TAXI_WORDS.finditer(text) if text[max(0, m.start() - 6):m.start()] != "round "]
+
+
+def test_every_taxi_example_still_occurs_once_in_the_taxi_instructions(bakehouse):
+    """An edit to an instruction must not leave a taxi example behind for other datasets."""
+    from agent import prompt_examples as pe
+    for text, pairs in [(builder.spec_instruction("nyc_taxi"), pe.spec_pairs(bakehouse)),
+                        (builder.builder_instruction("nyc_taxi"), pe.builder_pairs(bakehouse)),
+                        (critic.PROMPT, pe.critic_pairs(bakehouse))]:
+        assert all(text.count(old) == 1 for old, _ in pairs), [old for old, _ in pairs if text.count(old) != 1]
+
+
+def test_another_dataset_reads_no_taxi_examples_and_its_own_glossary(bakehouse, monkeypatch):
+    from agent import prompt_examples as pe
+    spec = builder.spec_instruction("bakehouse")
+    assert not _taxi_words(spec) and not _taxi_words(builder.builder_instruction("bakehouse"))
+    assert not _taxi_words(builder.explore_instruction("bakehouse"))
+    assert not _taxi_words(pe.localize(critic.PROMPT, pe.critic_pairs, "bakehouse"))
+    assert '"revenue": "sum(totalPrice)"' in spec                               # the config's glossary
+    assert '"domain": "bakehouse"' in builder.builder_instruction("bakehouse")
+    plain = DatasetConfig.model_validate({**BAKE, "glossary": [{"term": "weekend", "sql": "dayofweek(dateTime) IN (1, 7)"}]})
+    assert pe._definition(plain) == '"avg_discount_pct": "mean over orders of discount / amount * 100"'
+
+
+def test_the_critic_reviews_with_the_runs_dataset(bakehouse, monkeypatch):
+    import asyncio
+    from agent.artifacts import BuildArtifacts
+    from agent.context import RunContext
+    from agent.spec import RequestSpec
+    seen = []
+
+    async def fake(prompt, usage, model=None, temperature=0.2):
+        seen.append(prompt)
+        return {"verdict": "approve", "summary": "fine", "issues": []}
+    monkeypatch.setattr(critic, "critic_json", fake)
+    spec = RequestSpec(goal="g", output_name="bakehouse_t", grain=["a"], required_columns=["a"], verbatim_request="r")
+    art = BuildArtifacts(output_name="bakehouse_t", source_cte=f"SELECT a FROM {SALES}", select_sql="SELECT a FROM src")
+    for ds, word in (("bakehouse", "quantity <= 1000"), ("nyc_taxi", "trip_distance <= 100")):
+        ctx = RunContext(run_id="build_test", mode="build", request="r", spec=spec, dataset_id=ds)
+        asyncio.run(critic.review(ctx, spec, art, []))
+        assert word in seen[-1]
