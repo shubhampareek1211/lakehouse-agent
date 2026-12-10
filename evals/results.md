@@ -112,6 +112,12 @@ the ops pass found two more. All three are fixed:
   a schema-validation message instead of the real error. In this run that was a missing pipeline file; a missing
   table behaves the same way. Errors now reach the agent as MCP errors. This bug was pre-existing on `main` too.
 
+**Neutral prompt examples** (12/10, 03:20 to 04:15 EST). The spec-reader, builder and critic instructions now give
+other datasets neutral examples, and take the definitions example from the dataset's own glossary; taxi's text is
+unchanged. Rerun on bakehouse, all 6 tasks × 3 on one code version (`logs/bakehouse_prompts/`):
+- build 18/18 (pass^3 100%), gold-spec fidelity 100%, $0.095 and 31K tokens per run (was $0.11 to $0.16);
+- spec field accuracy 83%, unchanged (exact match 0/18 vs 2/18 before, within noise; it is near zero by design).
+
 After the fixes, `schema_drift` and `bad_join_key` passed in round 1. A local UI check on bakehouse also passed:
 - a verified question ("Chiba Chews, 90 sales");
 - a follow-up that used the session memory;
