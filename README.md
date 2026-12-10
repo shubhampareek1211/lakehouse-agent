@@ -162,8 +162,11 @@ uv run python scripts/seed_dataset.py tpch --yes --update # only with an ops con
 ```
 
 The proof dataset is `samples.bakehouse` (`config/datasets/bakehouse.yaml`): retail sales from 1 to 17 May 2024,
-with 6 questions and 6 build requests whose answers were checked live (62/62 checks). Its ops contract is tested
-offline (DuckDB), but its dev files are not seeded yet, and it has no eval baseline yet.
+with 6 questions and 6 build requests whose answers were checked live (62/62 checks). On it, with the same
+agents and no code written for it: build 18/18, questions 17/18, spec field accuracy 83%. That's after three fixes
+the first pass found (details in [`evals/results.md`](evals/results.md)). Its ops contract is tested offline
+(DuckDB); its dev files are not seeded yet. An agent-drafted config for `samples.tpch` passes all 25 checks
+unedited, though a person still has to correct its wording.
 
 ## Run it yourself
 

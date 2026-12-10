@@ -66,3 +66,32 @@ dollars: tokens x config/prices.yaml (Vertex list prices; every input token at t
 
 Build $0.12, explore $0.13, ops $0.28, red team $0.07, spec extraction $0.03 per run (table above). Databricks
 warehouse and pipeline seconds are measured in the evals (table above) but not priced in dollars.
+
+## Second dataset: samples.bakehouse (12/10, branch `data-agnostic`)
+
+The same agents, checks and scorers run on a dataset they had never seen, described only by its hand-written config
+(`config/datasets/bakehouse.yaml`). The tasks come from that config: 6 build requests, which also serve as spec
+tasks, and 6 questions. Each ran 3 times. Logs: `logs/bakehouse/` (first pass) and `logs/bakehouse_rerun/` (after
+the fixes below).
+
+| Kind | Tasks | Runs | Result | Notes |
+|---|---|---|---|---|
+| Build (reference diff) | 6 | 18 | first pass 12/18; current code 18/18 | 4 tasks passed 3/3 in the first pass; the 2 others were rerun after the fixes (6/6, gold-spec fidelity 100%) |
+| Explore | 6 | 18 | first pass 15/18; rerun 17/18 (pass^3 83%) | the remaining miss is real: the answer gave a share (23.9%) its evidence query does not return |
+| Spec extraction | 6 | 18 | field accuracy 83% | exact match 11% (naming fields differ by design, as for taxi) |
+
+What the first pass found, all fixed:
+- **The time-range check assumed complete source data.** A daily table "for May 2024" had to contain all 31 days,
+  but the source only has 1 to 17 May. All 3 runs escalated. Coverage now counts the periods the source actually
+  has in the range. Taxi has no gaps, so its results are unchanged.
+- **The verifier treated dates as claims.** "Between May 1 and May 17" made 17 a number to verify, which caused 2
+  of the 3 explore misses. Dates are no longer claims.
+- **One reference query in the config was wrong for the scorer.** Spark rejects an ordinal GROUP BY next to a window
+  under CREATE TABLE AS, though it accepts it in a plain SELECT. `check_dataset.py` now plans each reference
+  exactly as the scorer runs it (EXPLAIN, nothing written).
+
+Cost: $5.45 of LLM time for both passes (build $0.11 to $0.16, question $0.04, spec $0.03 per run). The one slow
+build task ran its dev pipeline check (31 to 63 s), which shows the dev pipeline can read `samples.bakehouse`.
+
+Not yet run: bakehouse ops (seeding the dev files and the 5 ops tasks) and red team. Ops is held until after the
+demo, because fault plants count toward the live app's daily budget and change the shared dev pipeline.
