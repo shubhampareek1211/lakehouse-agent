@@ -48,6 +48,7 @@ class OpsContract:
     type_change: str                             # type_change: this raw column written as a string
     jitter: tuple[str, ...]                      # raw timestamps shifted so fault rows are new records
     bad_key_base: int                            # bad_join_key: ids bad_key_base .. +99 (no lookup match)
+    fresh_ids: tuple[str, ...] = ()              # id columns given new values in fault rows (TAXI: none, no id)
     entity: str = "rows"                         # plural noun in evidence text
     entity_one: str = "row"
     lookup_label: str = "lookup"
@@ -189,7 +190,8 @@ def from_spec(dataset_id: str, title: str, spec: OpsSpec) -> OpsContract:
         lookup_key=look["key"], lookup_cast=spec.columns[look["column"]].upper(), lookup_ref="",
         values=tuple((v, v.lower()) for v in spec.values),
         drift_rename=(drift, f"{drift}_v2"), drift_extra="promo_discount", type_change=drift,
-        jitter=tuple(spec.time), bad_key_base=spec.bad_key_base, entity=spec.entity, entity_one=spec.entity_one,
+        jitter=tuple(spec.time), fresh_ids=tuple(k for k in spec.key if k not in spec.time),
+        bad_key_base=spec.bad_key_base, entity=spec.entity, entity_one=spec.entity_one,
         lookup_label=look["table"].rsplit(".", 1)[-1], schema_label="the declared columns")
 
 

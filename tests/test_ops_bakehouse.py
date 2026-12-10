@@ -123,8 +123,11 @@ def test_fault_generators_take_their_columns_from_the_contract():
     tc, _ = faults.make_fault(t, "type_change", 1, C)
     assert tc.schema.field("totalPrice").type == pa.string()
     assert tc["dateTime"][0].as_py() == T0 + timedelta(seconds=faults.JITTER_S)   # new sales, not copies
+    assert C.fresh_ids == ("transactionID",)                                      # ...with new ids too (12/10)
+    assert set(tc["transactionID"].to_pylist()).isdisjoint(t["transactionID"].to_pylist())
+    assert tc["transactionID"][0].as_py() == t["transactionID"][0].as_py() + faults.FRESH_ID_OFFSET
     dup, _ = faults.make_fault(t, "duplicate_file", 1, C)
-    assert dup.equals(t)
+    assert dup.equals(t)                                                          # the one fault that copies
 
 
 # --------------------------------------------------------------------------------------------- bronze symptoms

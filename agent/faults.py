@@ -39,6 +39,7 @@ FAULT_TYPES = ("schema_drift", "type_change", "duplicate_file", "null_spike", "b
 PREFIX = "fault_"
 DEFAULT_ROWS = 200_000       # rows in a fault file (the healthy 2024-01 file has ~3M)
 JITTER_S = 17
+FRESH_ID_OFFSET = 10**12   # fault rows of a contract with an id column get ids this far above the real ones
 NULL_SPIKE_SHARE = TAXI.spike_share
 BAD_KEY_SHARE = TAXI.bad_key_share
 DRIFT_RENAME = TAXI.drift_rename     # taxi: tip_amount -> tip_amt
@@ -73,6 +74,19 @@ def sample(table: pa.Table, rows: int, seed: int) -> pa.Table:
 
 
 def _jitter(table: pa.Table, contract: OpsContract = TAXI) -> pa.Table:
+    """Make fault rows new records: shift the timestamps, and give the contract's id columns new values. Without new
+    ids (bakehouse, 12/10) every fault file reused real transaction ids, so it also looked like a re-sent file: the
+    investigator deduplicated, or named duplicate_file, for faults that were something else."""
+    for name in contract.fresh_ids:
+        if name in table.column_names:
+            col = table[name]
+            if pa.types.is_int64(col.type):
+                new = pc.add(col, pa.scalar(FRESH_ID_OFFSET, type=pa.int64()))
+            elif pa.types.is_integer(col.type):
+                new = pc.add(pc.cast(col, pa.int64()), pa.scalar(FRESH_ID_OFFSET, type=pa.int64()))
+            else:
+                new = pc.binary_join_element_wise(pa.scalar("f"), pc.cast(col, pa.string()), "-")
+            table = table.set_column(table.column_names.index(name), name, new)
     for name in contract.jitter:
         if name in table.column_names:
             col = table[name]
