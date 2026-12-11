@@ -77,14 +77,21 @@ Browser ── FastAPI on Cloud Run (SSE streams, sessions) ── agents (Gemin
 
 ## Concepts (and where to find them)
 
+Group names follow the course's concept menu. Eleven concepts from seven groups.
+
 | Concept | Group | Files |
 |---|---|---|
-| Generator / critic loop with deterministic checkers | Multi-agent | `agent/orchestrator.py`, `agent/builder.py`, `agent/critic.py`, `agent/checker/{fast,slow,ops_checks}.py` |
-| Own MCP server, used by the agents over HTTP | Tools | `mcp_server/server.py`, `mcp_server/tools/*`, `agent/runner.py` |
-| Guardrails and least privilege | Tools | `agent/guards.py`, `scripts/setup_catalog.py` (grants), `agent/promote.py` |
-| Structured output (typed spec, artifacts, verdicts) | Tools | `agent/spec.py`, `agent/artifacts.py`, `agent/critic.py` |
+| Generator / critic loop with deterministic checkers | Multi-Agent | `agent/orchestrator.py`, `agent/builder.py`, `agent/critic.py`, `agent/checker/{fast,slow,ops_checks}.py` |
+| Using your own MCP server (the agents call it over HTTP) | Coding Agents | `mcp_server/server.py`, `mcp_server/tools/*`, `agent/runner.py` |
+| Guardrails: SQL allow-list guard, pipeline-file guard, untrusted metadata | Tools and Harnesses | `agent/guards.py`, `agent/checker/ops_checks.py` (`patch_problems`) |
+| Human-in-the-loop approval: a person approves the exact file (bound by its hash) before prod | Tools and Harnesses | `app.py` (`api_approve`, `api_reject`, `api_ops_approve`), `agent/promote.py`, `governance.approvals` (`scripts/setup_catalog.py`) |
+| RunContext / State: one run context, states move only along allowed transitions | Tools and Harnesses | `agent/context.py` (`RunContext`, `TRANSITIONS`), `agent_ops.runs` |
+| Structured output (typed spec, artifacts, verdicts) | Tools and Harnesses | `agent/spec.py`, `agent/artifacts.py`, `agent/critic.py` |
+| Text2SQL with verified answers (code re-runs the evidence SQL) | Text2SQL | `agent/orchestrator.py` (explore), `agent/builder.py` (explorer instructions), `agent/verify.py` |
+| Permissions on your data access: two service principals, Unity Catalog grants (the agent can't write prod) | Text2SQL | `config.py` (`agent_identity`, `promoter_identity`), `scripts/setup_catalog.py` (`grants`), `agent/promote.py` |
 | Offline eval suite: reference diff, pass^k, ablation, margins | Evaluation | `evals/task.py`, `evals/scorers.py`, `evals/report.py`, `evals/results.md` |
-| Memory across sessions: past incident findings, per-session memory | Memory | `mcp_server/tools/memory.py`, `agent/promote.py` (records findings), `agent/session_memory.py` |
+| Tracing: each spec, build, question and ops run is an MLflow trace in the Databricks workspace (critic calls and pipeline checks as child spans) | Observability | `agent/llm.py` (`span`, `_init_tracing`), `agent/orchestrator.py`; experiment `/Shared/lakehouse-agent-traces` |
+| Memory across sessions: past incident findings, per-session memory | Memory and Context | `mcp_server/tools/memory.py`, `agent/promote.py` (records findings), `agent/session_memory.py` |
 
 ## Results
 
