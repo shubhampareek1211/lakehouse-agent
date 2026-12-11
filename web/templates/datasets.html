@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Data, Lakehouse Agent{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Datasets</h1>
+  <p class="lead">What the agents can work on. A person writes each dataset's config (<span class="measured">config/datasets/&lt;id&gt;.yaml</span>): its tables, what the columns mean, terms, quirks and sample questions. Only these sources can be read by builds and cited by answers.</p>
+</div>
+<div class="stack">
+  {% for d in configs %}
+  <section class="panels" aria-labelledby="ds-{{ d.id }}">
+    <div class="pad-s panel-head">
+      <div><h2 id="ds-{{ d.id }}">{{ d.title }}</h2><span class="measured cool">{{ d.sources | join(", ") }}</span></div>
+      <div class="row">
+        {% if d.ops %}<span class="chip ok">Build, explore, ops</span>{% else %}<span class="chip">Build and explore</span>{% endif %}
+        {% if d.id == dataset.id %}<span class="chip person">In use</span>{% else %}<button type="button" class="btn" data-use="{{ d.id }}">Use this dataset</button>{% endif %}
+      </div>
+    </div>
+    <div class="pad stack-s">
+      {% if d.description %}<p>{{ d.description }}</p>{% endif %}
+      {% for t in d.tables %}
+      <details{% if loop.first %} open{% endif %}><summary><span class="measured">{{ t.table }}</span>{% if t.about %}: {{ t.about }}{% endif %}</summary>
+        {% if t.columns %}<dl class="facts">{% for c, note in t.columns.items() %}<dt class="measured">{{ c }}</dt><dd>{{ note }}</dd>{% endfor %}</dl>
+        {% else %}<p class="label">No column notes yet; the agents read the measured profile and the catalog comments.</p>{% endif %}
+      </details>
+      {% endfor %}
+      {% if d.glossary %}<p class="label">Terms</p><dl class="facts">{% for g in d.glossary %}<dt>{{ g.term }}</dt><dd class="measured">{{ g.sql }}</dd>{% endfor %}</dl>{% endif %}
+      {% if d.quirks %}<p class="label">Known quirks</p><ul>{% for q in d.quirks %}<li>{{ q }}</li>{% endfor %}</ul>{% endif %}
+      {% if d.sensitive %}<p class="label">Sensitive columns (values never shown): <span class="measured">{{ d.sensitive | join(", ") }}</span></p>{% endif %}
+      <p class="label">Promoted tables go to <span class="measured">{{ d.gold }}</span>.{% if d.examples.questions %} Sample questions: {{ d.examples.questions | join("; ") }}.{% endif %}</p>
+    </div>
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}
+{% block scripts %}<script>initDatasets();</script>{% endblock %}

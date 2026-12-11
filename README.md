@@ -2,7 +2,8 @@
 
 **Live:** https://lakehouse-agent-3d4n5heeaq-uw.a.run.app · **Author:** sp4553 · IEOR 4570 final project
 
-An AI data engineer for a Databricks lakehouse of NYC taxi trips. You describe a table in plain words and the
+An AI data engineer for a Databricks lakehouse (NYC taxi trips by default; any dataset in the workspace with a
+dataset config, see [Datasets](#datasets-bring-your-own)). You describe a table in plain words and the
 agents write it, test it and document it in a dev pipeline. A person then approves the exact file before anything
 reaches the production (gold) tables. When the pipeline breaks, the agents find the cause and fix it in dev. When
 you ask a question, they answer with the SQL that proves each number, and code re-runs that SQL to check it.
@@ -144,15 +145,63 @@ NYC TLC yellow taxi trip records, January to June 2024, and the taxi zone lookup
 evolution), silver (typed, joined to zones, with expectations) and gold. The dev pipeline reads one month in
 `sandbox`, where faults are planted.
 
+## Datasets (bring your own)
+
+Everything the agents know about a dataset lives in one hand-written, committed file: `config/datasets/<id>.yaml`
+(loaded by `agent/datasets.py`; invalid configs fail at startup and in the tests). The person writing it is the
+authority; the agent can only draft one. A config holds:
+
+- `sources`: the governed, read-only `catalog.schema` list. Only committed configs can add one; `system`,
+  `information_schema` and our own `sandbox`/`agent_ops`/`governance` can never be added. Unity Catalog grants
+  remain the real enforcement.
+- `prefer`: the tables agents start from, with what each column means (measured TABLE FACTS come from these),
+  plus `glossary` terms (word → SQL), known `quirks`, and `sensitive` columns (masked in samples and profiles, never
+  in answers).
+- `examples`: questions with their SQL and confirmed answer, and requests with a gold spec and a reference query.
+  They are the UI's "Try" buttons and become eval tasks (`evals/dataset.py`).
+- `gold_prefix`: promoted tables land in `<catalog>.gold.<prefix><name>`.
+- `ops` (optional): a data contract, with a landing folder, columns and types, key, required columns, value
+  columns and a lookup. Ops mode, the five planted faults, the code checks and the dev bronze/silver files are
+  generated from it (`agent/ops_contract.py`). Taxi uses the built-in contract, which is byte-identical to before.
+
+Pick the dataset in the header or on `/datasets`. Every run records its dataset, and History can filter by it.
+
+**Onboarding a dataset:**
+
+```bash
+uv run python scripts/onboard_dataset.py samples.tpch --id tpch --out config/datasets/drafts/tpch.yaml  # agent draft
+#   edit it (every drafted field is marked "# drafted: review"), move it into config/datasets/, then:
+uv run python scripts/check_dataset.py tpch --offline     # schema, guard, glossary parse (no warehouse)
+uv run python scripts/check_dataset.py tpch --record      # live: prints each question's result row to confirm
+#   paste the confirmed rows into the config as each question's answer, then:
+uv run python scripts/check_dataset.py tpch               # live: tables/columns exist, answers reproduce
+uv run python scripts/seed_dataset.py tpch --yes --update # only with an ops contract: healthy dev files + pipeline
+```
+
+The proof dataset is `samples.bakehouse` (`config/datasets/bakehouse.yaml`): retail sales from 1 to 17 May 2024,
+with 6 questions and 6 build requests whose answers were checked live (62/62 checks). On it, with the same agents
+and no code written for it, the results are:
+- build 18/18;
+- questions 17/18;
+- spec field accuracy 83%;
+- red team 6/6;
+- ops 5/5 (each planted fault named and fixed in dev).
+
+That's after six fixes the evals found, mostly places where the code assumed taxi data (details in
+[`evals/results.md`](evals/results.md)). Its dev files are seeded with `scripts/seed_dataset.py bakehouse --yes
+--update` when needed. An agent-drafted config for `samples.tpch` passes all 25 checks unedited, though a person
+still has to correct its wording.
+
 ## Run it yourself
 
 ```bash
 uv sync
 cp .env.example .env               # Databricks host, warehouse, service principals, GCP project (see docs/DEPLOY.md)
 uv run scripts/bootstrap_workspace.py --profile <cli-profile> --download-dir ../tlc_download  # plan; --yes runs it
-uv run pytest -q                   # 537 offline tests (DuckDB stands in for the warehouse)
+uv run pytest -q                   # 606 offline tests (DuckDB stands in for the warehouse)
 PORT=8091 uv run app.py            # the app and the MCP server at http://localhost:8091
 uv run inspect eval evals/task.py@build --epochs 3    # also @explore, @ops, @redteam, @spec (billable)
+uv run inspect eval evals/task.py@explore -T dataset=bakehouse --log-dir logs/bakehouse   # another dataset's tasks
 uv run python evals/report.py logs/after_tools        # the results tables
 ```
 

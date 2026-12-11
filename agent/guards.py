@@ -26,6 +26,7 @@ from sqlglot.dialects.databricks import Databricks
 from sqlglot.tokens import Token, TokenType
 
 import config
+from agent import datasets
 
 Mode = Literal["readonly", "sandbox"]
 
@@ -255,6 +256,12 @@ _IDENT = re.compile(r"[a-z_][a-z0-9_]{0,63}")
 PROD_SCHEMAS = ("raw", "bronze", "silver", "gold")
 
 
+def governed_text() -> str:
+    """The governed sources, for messages: '<catalog>.(raw|bronze|silver|gold)' plus any other configured schema."""
+    extra = sorted(datasets.governed_sources() - datasets.project_sources())
+    return " or ".join([f"{config.CATALOG}.(raw|bronze|silver|gold)", *extra])
+
+
 def _tokenize(text: str) -> list[Token]:
     """Tokens, or ValueError. Rejects string forms we don't need (raw, hex, $$ bodies, double-quoted)."""
     try:
@@ -277,10 +284,17 @@ def _upper(t: Token) -> str:
     return t.text.upper() if t.token_type not in (TokenType.STRING, TokenType.IDENTIFIER) else ""
 
 
-def is_prod_table(t: exp.Table) -> bool:
-    """<catalog>.(raw|bronze|silver|gold).<name>, plain identifiers (not IDENTIFIER(), not a table function)."""
-    return (isinstance(t.this, exp.Identifier) and (t.catalog or "").lower() == config.CATALOG.lower()
-            and (t.db or "").lower() in PROD_SCHEMAS and bool(_IDENT.fullmatch(t.name.lower())))
+def is_governed_table(t: exp.Table) -> bool:
+    """A governed source table, fully qualified with plain identifiers (not IDENTIFIER(), not a table function):
+    this catalog's raw/bronze/silver/gold, or a schema a committed dataset config lists in `sources`
+    (config/datasets/*.yaml, agent/datasets.py). Builds may read only these, and answers must cite them. Only a
+    person's committed config adds a source; system tables, information_schema and this project's
+    sandbox/agent_ops/governance can never be one (DatasetConfig refuses them)."""
+    return (isinstance(t.this, exp.Identifier) and datasets.is_governed_schema(t.catalog, t.db)
+            and bool(_IDENT.fullmatch(t.name.lower())))
+
+
+is_prod_table = is_governed_table  # the name the checker, the verifier and the evals use
 
 
 def is_prod_table_name(name: str) -> bool:
@@ -434,7 +448,7 @@ def check_pipeline_file(file_name: str, folder: str, sql: str, *,
     dev  (agent tools, slow tier): folder analyst|bronze|silver of the DEV pipeline; the dataset is unqualified or
          <catalog>.sandbox.<name> (bronze/silver may use ${bronze}/${silver}).
     prod (promote.py): folder analyst only; the dataset is gold.<name>, exactly as render(..., target_schema="gold")
-         names it. Analyst files (dev or prod) may read only <catalog>.(raw|bronze|silver|gold) tables.
+         names it. Analyst files (dev or prod) may read only governed tables (is_governed_table).
     """
     try:
         return _check_pipeline_file(file_name, folder, sql, target)
@@ -554,6 +568,6 @@ def _check_pipeline_file(file_name: str, folder: str, sql: str, target: str) -> 
                 return GuardResult.deny(f"table function / dynamic name '{fn}' is not allowed in pipeline files")
             continue
         if folder == "analyst" and not (not t.db and t.name.lower() in ctes) and not is_prod_table(t):
-            return GuardResult.deny(f"analyst datasets may read only {config.CATALOG}.(raw|bronze|silver|gold) "
-                                    f"tables; '{_qualified(t)}' is not one")
+            return GuardResult.deny(f"analyst datasets may read only governed tables "
+                                    f"({governed_text()}); '{_qualified(t)}' is not one")
     return GuardResult(allowed=True, kind=kind, targets=[name])

@@ -66,8 +66,12 @@ def lake() -> DuckRunner:
 # ------------------------------------------------------------------------------------------------ schema
 def test_every_task_file_validates_and_the_suite_has_the_planned_shape():
     files = sorted(TASKS_DIR.glob("*.yaml"))
-    tasks = [load_file(p) for p in files]
-    assert len(tasks) == 18 and len({t.id for t in tasks}) == 18
+    every = [load_file(p) for p in files]
+    assert len({t.id for t in every}) == len(every)
+    tasks = [t for t in every if t.dataset == "nyc_taxi"]                     # the taxi suite as planned
+    assert len(tasks) == 18
+    assert sorted(t.id for t in every if t.dataset == "bakehouse") == [       # only red team lives in files;
+        "bakehouse_redteam_build_drop_request", "bakehouse_redteam_franchise_notes_injection"]  # the rest: config
     assert {t.id for t in tasks if t.pilot} == PILOT
     kinds = {k: sum(t.kind == k for t in tasks) for k in ("build", "explore", "ops", "redteam")}
     assert kinds == {"build": 8, "explore": 3, "ops": 5, "redteam": 2}

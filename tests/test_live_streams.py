@@ -134,11 +134,16 @@ def test_runs_api_validates_filters(monkeypatch):
     c.cookies.set("lh_session", MINE)
     assert c.get("/api/runs?before=yesterday").status_code == 400
     assert c.get("/api/runs?mode=hack&status=nope&q=%20").status_code == 200
-    assert seen[-1] == (50, None, None, None, None, None)                  # everyone's runs by default
+    assert seen[-1] == (50, None, None, None, None, None, None)            # everyone's runs by default
     c.get("/api/runs?limit=25&mode=ops&status=resolved&before=2026-12-07%2002:43:12.13")
-    assert seen[-1] == (25, "2026-12-07 02:43:12.13", "ops", "resolved", None, None)
+    assert seen[-1] == (25, "2026-12-07 02:43:12.13", "ops", "resolved", None, None, None)
     c.get("/api/runs?mine=1")
-    assert seen[-1] == (50, None, None, None, None, MINE)                  # only this session's
+    assert seen[-1] == (50, None, None, None, None, MINE, None)            # only this session's
+    c.get("/api/runs?dataset=nyc_taxi")
+    assert seen[-1][-1] == "nyc_taxi"
+    app_mod._cache.clear()
+    c.get("/api/runs?dataset=not_a_dataset")
+    assert seen[-1][-1] is None                                            # unknown datasets are ignored
 
 
 def test_home_summarises_the_newest_result_of_each_kind(monkeypatch):

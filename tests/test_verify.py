@@ -33,10 +33,17 @@ def test_precision_follows_how_the_number_was_written():
 
 
 def test_evidence_must_read_a_prod_table():
-    assert "reads no prod table" in evidence_problem("SELECT 58464 AS negative_trips, 1.63 AS pct")
+    assert "reads no governed table" in evidence_problem("SELECT 58464 AS negative_trips, 1.63 AS pct")
     assert evidence_problem(f"SELECT count_if(fare_amount < 0) FROM {C}.silver.trips") is None
     assert "guard" in evidence_problem(f"SELECT ai_gen('x') FROM {C}.silver.trips")
     assert evidence_problem("") == "no evidence SQL"
+
+
+def test_dates_are_not_claims_but_numbers_next_to_them_are():
+    """bakehouse explore (12/10): 'Between May 1 and May 17, 2024, ... 15,912' was unverified because of the 17."""
+    text = ("Between May 1 and May 17, 2024, weekend revenue was 15,912; on 2024-05-17 it was 413, over 1\u201317 May "
+            "(May 1-17), the 17th of May included. In May 3 and 25 sales were refunded; you may 20 times check.")
+    assert sorted(c.value for c in claims_to_verify(text, [], "")) == [20, 25, 413, 15912]
 
 
 def test_incidental_numbers_are_not_claims():

@@ -15,6 +15,8 @@
     <label class="label" for="st">Status</label>
     <select id="st" class="input" name="status"><option value="">Any</option></select>
     <input id="hq" class="input" type="search" name="q" aria-label="Search runs" placeholder="Search requests or tables">
+    <label class="label" for="ds">Dataset</label>
+    <select id="ds" class="input" name="dataset"><option value="">Any</option>{% for d in datasets %}<option value="{{ d.id }}">{{ d.title }}</option>{% endfor %}</select>
     <label class="check nowrap"><input id="mine" type="checkbox" name="mine"><span>Only this session</span></label>
   </div>
 </form>

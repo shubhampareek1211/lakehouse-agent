@@ -268,7 +268,7 @@ def approve_ops(run_id: str, sent_hash: str, approver: str, note: str = "") -> d
         record_decision(run_id, "approve", approver, stored, note)
         result: dict = {"resolution": RESOLUTION, "artifact_hash": stored, "approver": approver[:100]}
         try:
-            result["finding_id"] = _record_ops_finding(run_id, diag, patch)
+            result["finding_id"] = _record_ops_finding(run_id, diag, patch, _contract(ctx))
         except Exception as e:  # the decision stands; the memory entry is best effort
             result["finding_error"] = f"{type(e).__name__}: {str(e)[:300]}"
         ctx.result = {**ctx.result, "ops_decision": result}
@@ -277,17 +277,25 @@ def approve_ops(run_id: str, sent_hash: str, approver: str, note: str = "") -> d
     return {"status": "resolved", **result}
 
 
-def _record_ops_finding(run_id: str, diag: dict, patch: str | None) -> str:
+def _contract(ctx):
+    """The ops contract of a run's dataset (agent/ops_contract.py; the taxi pipeline for older runs)."""
+    from agent.ops_contract import TAXI, for_dataset
+    return for_dataset(ctx.dataset_id or None) or TAXI
+
+
+def _record_ops_finding(run_id: str, diag: dict, patch: str | None, contract=None) -> str:
     """Memory for future investigations (search_past_findings), attributed to this run."""
+    from agent.ops_contract import TAXI
     from mcp_server.tools.memory import save_finding
+    c = contract or TAXI
     f = save_finding(
         category=diag.get("category") or "other",
         summary=f"[{run_id}] {diag.get('category')} on {diag.get('affected_column') or 'the table'}: "
                 f"{diag.get('evidence', '')}"[:500],
         root_cause=diag.get("root_cause", ""),
-        fix=diag.get("fix_summary", "") + (" (dev silver/trips.sql patched and approved; prod unaffected)"
+        fix=diag.get("fix_summary", "") + (f" (dev silver/{c.silver_file} patched and approved; prod unaffected)"
                                            if patch else ""),
-        tables=[f"{config.CATALOG}.sandbox.yellow_trips", f"{config.CATALOG}.sandbox.trips"], run_id=run_id)
+        tables=list(c.dev_tables), run_id=run_id)
     return f.finding_id
 
 
@@ -305,4 +313,4 @@ def reject_ops(run_id: str, approver: str, note: str = "") -> dict:
         record_decision(run_id, "reject", approver, ctx.result.get("artifact_hash"), note)
         ctx.set_status("rejected", approver=approver[:100])
         ctx.flush()
-    return {"status": "rejected", "dev_silver": restore_if_current(ctx.result.get("patch"))}
+    return {"status": "rejected", "dev_silver": restore_if_current(ctx.result.get("patch"), _contract(ctx))}

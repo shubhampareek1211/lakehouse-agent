@@ -5,12 +5,18 @@
   <h1>Ops drills</h1>
   <p class="lead">Plant a known fault in dev data, then let the agent find it and fix it in dev. Prod is never touched here.</p>
 </div>
+{% if not dataset_ops %}
+<section class="panel pad stack-s" role="status">
+  <p><strong>{{ dataset.title }}</strong> has no ops data contract yet, so there is no dev pipeline to plant a fault in.</p>
+  <p class="label">Ops drills need a contract in the dataset's config (its landed files, key, required columns and lookups). Switch to a dataset with ops on the <a href="/datasets">Data</a> page.</p>
+</section>
+{% else %}
 <div id="health">
   <section class="panel pad stack-s" aria-busy="true"><span class="skel"></span><span class="skel"></span><span class="skel"></span><span class="sr">Loading pipeline health</span></section>
 </div>
 <div class="split wide-right">
   <section class="panels" aria-labelledby="lab-h">
-    <div class="pad stack-s"><h2 id="lab-h">Plant a fault</h2><p>Copies a real January 2024 file into the dev source with one problem in it, starts a dev update as a scheduled load would, and records what was planted.</p></div>
+    <div class="pad stack-s"><h2 id="lab-h">Plant a fault</h2><p>Copies {{ ops_source }} into the dev source with one problem in it, starts a dev update as a scheduled load would, and records what was planted.</p></div>
     <fieldset class="choices">
       <legend class="sr">Fault type</legend>
       {% for id, label, what in faults %}
@@ -43,5 +49,6 @@
     <div class="pad stack-s hidden" id="invDone"></div>
   </section>
 </div>
+{% endif %}
 {% endblock %}
-{% block scripts %}<script>initOps();</script>{% endblock %}
+{% block scripts %}{% if dataset_ops %}<script>initOps();</script>{% endif %}{% endblock %}

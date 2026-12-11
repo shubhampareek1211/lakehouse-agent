@@ -19,6 +19,7 @@ import config
 
 from agent.artifacts import BuildArtifacts, CheckResult
 from agent.context import RunContext
+from agent import prompt_examples
 from agent.llm import critic_json
 from agent.spec import RequestSpec
 
@@ -94,7 +95,7 @@ def _detail_limit(name: str) -> int:
 
 
 async def review(ctx: RunContext, spec: RequestSpec, art: BuildArtifacts, checks: list[CheckResult]) -> CriticVerdict:
-    prompt = PROMPT.format(
+    prompt = prompt_examples.localize(PROMPT, prompt_examples.critic_pairs, ctx.dataset_id).format(
         request=ctx.request, spec=spec.model_dump_json(indent=1),
         artifacts=json.dumps({"full_query": art.full_query(), "expectations": [e.model_dump() for e in art.expectations],
                               "table_comment": art.table_comment, "column_comments": art.column_comments,

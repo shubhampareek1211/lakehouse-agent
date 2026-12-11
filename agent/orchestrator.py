@@ -15,7 +15,7 @@ import asyncio
 import json
 
 import config
-from agent import builder, critic, ops, session_memory, table_facts
+from agent import builder, critic, datasets, ops, session_memory, table_facts
 from agent.artifacts import CheckResult
 from agent.checker import fast, ops_checks, slow
 from agent.context import TRANSITIONS, Emit, RunContext, StateError, artifact_hash, transition
@@ -40,17 +40,17 @@ async def _started(ctx: RunContext, kind: str) -> None:
 
 async def _remember(ctx: RunContext) -> None:
     """Give the run its session's note (explorer and spec reader only; agent/session_memory.py)."""
-    ctx.memory = await asyncio.to_thread(session_memory.context_for, ctx.session_id, ctx.run_id)
+    ctx.memory = await asyncio.to_thread(session_memory.context_for, ctx.session_id, ctx.run_id, ctx.dataset_id)
     if ctx.memory:
         n = sum(line.startswith("- ") for line in ctx.memory.splitlines())
         await ctx.event("stage", {"stage": "memory", "text": f"Remembering {n} earlier result{'s' if n != 1 else ''} "
                                                              f"from this session"})
 
 
-async def propose_spec(request: str, emit: Emit = None,
-                       session_id: str | None = None) -> tuple[RunContext, list[str]]:
+async def propose_spec(request: str, emit: Emit = None, session_id: str | None = None,
+                       dataset_id: str | None = None) -> tuple[RunContext, list[str]]:
     """Step 1 of a build: extract a typed spec for the human to confirm or edit."""
-    ctx = RunContext.new("build", request, emit=emit, session_id=session_id)
+    ctx = RunContext.new("build", request, emit=emit, session_id=session_id, dataset_id=dataset_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
     await _started(ctx, "spec_requested")
     try:
@@ -61,6 +61,8 @@ async def propose_spec(request: str, emit: Emit = None,
     except BaseException as e:
         await _fail(ctx, e)
         raise
+    # the dataset's gold prefix (e.g. bakehouse_), so two datasets can never promote to the same table name
+    spec = spec.model_copy(update={"output_name": datasets.gold_name(ctx.dataset_id, spec.output_name)})
     ctx.spec = spec
     await ctx.event("spec", {"spec": spec.model_dump(mode="json"), "problems": problems})
     ctx.set_status("awaiting_spec_confirmation", problems=problems)
@@ -139,7 +141,7 @@ async def _build_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) ->
         #    the builder doesn't spend tool calls rediscovering them (agent/table_facts.py)
         if not ctx.facts:
             facts, why = await _phase(ctx, "table facts",
-                                      table_facts.for_run(ctx, table_facts.build_tables(spec)), llm=False)
+                                      table_facts.for_run(ctx, table_facts.build_tables(spec, ctx.dataset_id)), llm=False)
             if why:
                 return await _escalate(ctx, why)
             ctx.facts = facts or ""
@@ -232,8 +234,9 @@ async def _fail(ctx: RunContext, e: BaseException) -> None:
         pass
 
 
-async def run_explore(question: str, emit: Emit = None, session_id: str | None = None) -> RunContext:
-    ctx = RunContext.new("explore", question, emit=emit, session_id=session_id)
+async def run_explore(question: str, emit: Emit = None, session_id: str | None = None,
+                      dataset_id: str | None = None) -> RunContext:
+    ctx = RunContext.new("explore", question, emit=emit, session_id=session_id, dataset_id=dataset_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
     await _started(ctx, "explore_asked")
     try:
@@ -282,7 +285,8 @@ def _verify_answer(ans: builder.Answer, question: str = "") -> tuple[bool, str]:
 
 # ------------------------------------------------------------------------------------------------- ops
 async def run_ops(request: str | None = None, emit: Emit = None, use_critic: bool = True,
-                  run_slow_tier: bool = True, session_id: str | None = None) -> RunContext:
+                  run_slow_tier: bool = True, session_id: str | None = None,
+                  dataset_id: str | None = None) -> RunContext:
     """Investigate the dev pipeline, name the fault with evidence, fix it in dev, and wait for a human.
 
     Same loop shape and limits as a build. Ends in awaiting_approval, escalated or failed; ctx.result["diagnosis"]
@@ -290,7 +294,7 @@ async def run_ops(request: str | None = None, emit: Emit = None, use_critic: boo
     and reviewed but not applied, and the result says so (verified_in_dev: false)."""
     # no session memory for ops: the investigator works from the data as it is now, not from earlier runs
     ctx = RunContext.new("ops", (request or "").strip()[:2000] or ops.DEFAULT_REQUEST, emit=emit,
-                         session_id=session_id)
+                         session_id=session_id, dataset_id=dataset_id)
     await asyncio.to_thread(ctx.flush)  # the 'created' row counts toward the daily cap right away
     await _started(ctx, "ops_started")
     try:
@@ -307,13 +311,14 @@ def _ops_extra(diag: "ops.Diagnosis | None") -> dict:
     return {"diagnosis": diag.public(), "patch": diag.fix} if diag else {"diagnosis": None}
 
 
-def _dev_silver_text() -> tuple[str, str | None]:
+def _dev_silver_text(contract=None) -> tuple[str, str | None]:
     """The dev silver file the investigator starts from (and the base of the patch diff), plus a warning."""
+    from agent.ops_contract import TAXI
+    c = contract or TAXI
     try:
-        return ops_checks.read_dev_silver(), None
+        return ops_checks.read_dev_silver(contract=c), None
     except Exception as e:
-        from agent.faults import BASELINE_SILVER
-        return BASELINE_SILVER.read_text(), f"could not read the dev silver file ({type(e).__name__}); using the repo copy"
+        return c.baseline_silver(), f"could not read the dev silver file ({type(e).__name__}); using the baseline copy"
 
 
 def _wait_dev_idle() -> str | None:
@@ -327,6 +332,7 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
     feedback: list | None = None
     diag: ops.Diagnosis | None = None
     symptoms = None  # bronze measurements: the slow tier never changes bronze's fault rows, so measure once
+    contract = ops.contract_of(ctx)  # the dataset's tables, columns and checks (agent/ops_contract.py)
     with span("run_ops", "CHAIN", {"run_id": ctx.run_id, "request": ctx.request}) as root:
         ctx.trace_id = getattr(root, "trace_id", None)
         # An update started by the fault injection must finish first, or the fault is not in the tables yet.
@@ -337,7 +343,7 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
             return await _escalate(ctx, why, _ops_extra(diag))
         if busy:
             await ctx.event("warn", {"text": busy})
-        silver_text, warn = await asyncio.to_thread(_dev_silver_text)
+        silver_text, warn = await asyncio.to_thread(_dev_silver_text, contract)
         if warn:
             await ctx.event("warn", {"text": warn})
         for round_no in range(1, config.MAX_ROUNDS + 1):
@@ -350,13 +356,15 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
             ops.record_diagnosis(ctx, diag)
             ctx.result = {**ctx.result, **_ops_extra(diag)}
             await ctx.event("diagnosis", {"diagnosis": diag.public(), "notes": diag.notes,
-                                          "diff": ops.patch_diff(silver_text, diag.fix)})
+                                          "diff": ops.patch_diff(silver_text, diag.fix,
+                                                                 silver_file=contract.silver_file)})
 
             # 2. Ops prechecks (code, no LLM): ground truth untouched, category vs bronze, patch guarded
             calls = [e for e in ctx._events if e["kind"] == "tool_call"]  # this round's (earlier ones are flushed)
             with span(f"ops_precheck_r{ctx.round}", "TOOL"):
                 res, why = await _phase(ctx, "ops checks",
-                                        asyncio.to_thread(ops_checks.precheck, client(), diag, calls, symptoms),
+                                        asyncio.to_thread(ops_checks.precheck, client(), diag, calls, symptoms,
+                                                          contract=contract),
                                         llm=False)
             if why:
                 return await _escalate(ctx, why, _ops_extra(diag))
@@ -393,7 +401,7 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
                 await ctx.event("stage", {"stage": "pipeline", "text": "Applying the patch in the dev pipeline, "
                                                                        "validating, updating (2-5 min)"})
                 with span("ops_slow_checker", "TOOL"):
-                    slow_checks = await asyncio.to_thread(ops_checks.run_in_dev, diag.fix)
+                    slow_checks = await asyncio.to_thread(ops_checks.run_in_dev, diag.fix, contract=contract)
                 ctx.add_checks(slow_checks)
                 await ctx.event("checks", {"tier": "slow", "checks": [c.model_dump() for c in slow_checks]})
                 if failed := [c for c in slow_checks if not c.passed]:
@@ -401,7 +409,8 @@ async def _ops_loop(ctx: RunContext, use_critic: bool, run_slow_tier: bool) -> R
                     continue
 
             h = ops.ops_hash(ctx.run_id, diag.public(), diag.fix)
-            ctx.result = {**_ops_extra(diag), "patch_diff": ops.patch_diff(silver_text, diag.fix),
+            ctx.result = {**_ops_extra(diag), "patch_diff": ops.patch_diff(silver_text, diag.fix,
+                                                                           silver_file=contract.silver_file),
                           "artifact_hash": h, "verified_in_dev": run_slow_tier,
                           "critic": ctx.verdicts.get(ctx.round), "trace_url": trace_url(ctx.trace_id)}
             ctx.set_status("awaiting_approval", artifact_hash=h)
@@ -416,7 +425,7 @@ def load_summary(run_id: str) -> dict:
 
 
 def history(limit: int = 50, before: str | None = None, mode: str | None = None, status: str | None = None,
-            q: str | None = None, session: str | None = None) -> list[dict]:
+            q: str | None = None, session: str | None = None, dataset: str | None = None) -> list[dict]:
     """Newest runs first. `before` (a ts from an earlier page) pages back; mode/status/q filter (q: words in the
     request or result, case-insensitive); `session` keeps one web session's runs. Values are bound as parameters."""
     from agent.llm import Usage
@@ -438,6 +447,9 @@ def history(limit: int = 50, before: str | None = None, mode: str | None = None,
     if session:
         where.append("get_json_object(payload, '$.session_id') = :session")
         params["session"] = session
+    if dataset:  # runs from before datasets existed are the default dataset's
+        where.append("coalesce(nullif(get_json_object(payload, '$.dataset'), ''), :default_dataset) = :dataset")
+        params.update(dataset=dataset, default_dataset=datasets.default_id())
     cond = f"WHERE {' AND '.join(where)} " if where else ""
     rows = client().sql(f"SELECT run_id, mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
                         f"{cond}ORDER BY ts DESC LIMIT {int(limit)}", params or None, max_rows=limit).rows
@@ -445,6 +457,7 @@ def history(limit: int = 50, before: str | None = None, mode: str | None = None,
     for run_id, mode_, status_, ts, payload in rows:
         p = json.loads(payload)
         out.append({"run_id": run_id, "mode": mode_, "status": status_, "ts": ts, "request": p.get("request", "")[:200],
+                    "dataset": p.get("dataset") or datasets.default_id(),
                     "rounds": p.get("rounds"), "usage": Usage.priced(p.get("usage")), "seconds": p.get("seconds"),
                     "trace_url": (p.get("result") or {}).get("trace_url")})
     return out

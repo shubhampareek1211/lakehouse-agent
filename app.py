@@ -52,7 +52,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 import config
-from agent import session_memory
+from agent import datasets, session_memory
 from mcp_server.server import mcp_app
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
@@ -64,25 +64,8 @@ app.mount("/mcp", mcp_app)
 app.mount("/static", StaticFiles(directory=WEB / "static"), name="static")
 templates = Jinja2Templates(directory=WEB / "templates")
 
-SAMPLES = {
-    "build": "Create a daily table of airport pickups (JFK, LGA, EWR) for Jan to Jun 2024 with trip count, median "
-             "fare, and average tip percentage. Keep trips with null passenger_count. Exclude fares <= 0. Use "
-             "snake_case column names.",
-    "explore": "How many trips in March 2024 had a negative fare, and what share of all March trips is that?",
-}
-# "Try" buttons under the request box: (label, request). The first of each is SAMPLES' default text.
-TRY = {
-    "build": [("Airport pickups by day", SAMPLES["build"]),
-              ("Trips by borough and month", "Create a monthly table by pickup borough for January to June 2024 with "
-               "the number of trips, total fare revenue, average fare per mile, and the share of trips paid by credit "
-               "card."),
-              ("Demand by hour", "Create a table hourly_demand_by_borough of taxi demand by hour of day and pickup "
-               "borough for January to June 2024, with the trip count and the average trip distance.")],
-    "explore": [("Negative fares in March", SAMPLES["explore"]),
-                ("Busiest borough in February", "Which pickup borough had the most trips in February 2024, and how "
-                 "many?"),
-                ("Card share in Q1", "What share of trips in January to March 2024 were paid by credit card?")],
-}
+# The sample requests and "Try" buttons come from the dataset's config (config/datasets/<id>.yaml, `examples`).
+SAMPLES, TRY = datasets.samples()  # the default dataset's: tests and anything without a request
 # Ops page: what each planted fault does, in words (agent/faults.py make_fault).
 FAULT_INFO = {
     "schema_drift": ("Schema drift", "tip_amount is renamed to tip_amt and a new column appears in one file"),
@@ -139,6 +122,25 @@ async def web_session(request: Request, call_next):
 
 def _sid(request: Request) -> str | None:
     return getattr(request.state, "session_id", None)
+
+
+DATASET_COOKIE = "lh_dataset"
+
+
+def _dataset(request: Request) -> datasets.DatasetConfig:
+    """The dataset this browser works on (cookie lh_dataset; an unknown or missing id means the default)."""
+    try:
+        return datasets.get(request.cookies.get(DATASET_COOKIE) or None)
+    except KeyError:
+        return datasets.get()
+
+
+def _check_ops(request: Request) -> datasets.DatasetConfig:
+    ds = _dataset(request)
+    if not datasets.supports_ops(ds.id):
+        raise HTTPException(409, f"{ds.title} has no ops data contract yet, so there is nothing to plant or "
+                                 f"investigate. Switch to a dataset with ops on the Data page.")
+    return ds
 
 
 def _remember(request: Request, kind: str, payload: dict | None = None, run_id: str | None = None) -> None:
@@ -340,8 +342,12 @@ def _critic_label() -> str:
 
 
 def _page(request: Request, name: str, **ctx) -> HTMLResponse:
-    resp = templates.TemplateResponse(request, name, {"samples": SAMPLES, "try": TRY, "catalog": config.CATALOG, "token_budget": config.TOKEN_BUDGET,
-                                                      "static_v": STATIC_V, "critic_label": _critic_label(), **ctx})
+    ds = _dataset(request)
+    samples, try_ = datasets.samples(ds.id)
+    resp = templates.TemplateResponse(request, name, {
+        "samples": samples, "try": try_, "catalog": config.CATALOG, "token_budget": config.TOKEN_BUDGET,
+        "static_v": STATIC_V, "critic_label": _critic_label(), "dataset": ds, "datasets": datasets.all(),
+        "dataset_ops": datasets.supports_ops(ds.id), **ctx})
     resp.headers["Cache-Control"] = "no-cache"
     return resp
 
@@ -365,14 +371,60 @@ async def explore_page(request: Request):
 async def ops_page(request: Request):
     from agent.faults import FAULT_TYPES
     from agent.ops import DEFAULT_REQUEST
-    faults = [(f, *FAULT_INFO.get(f, (f.replace("_", " ").capitalize(), ""))) for f in FAULT_TYPES]
+    from agent.ops_contract import for_dataset
+    c = for_dataset(_dataset(request).id)
+    info = _fault_info(c) if c else {}
+    faults = [(f, *info.get(f, (f.replace("_", " ").capitalize(), ""))) for f in FAULT_TYPES]
+    source = ("a real January 2024 file" if c is None or c.builtin
+              else f"a landed {c.title} file ({c.entity})")
     return _page(request, "ops.html", active="ops", fault_types=FAULT_TYPES, faults=faults,
-                 ops_request=DEFAULT_REQUEST)
+                 ops_request=DEFAULT_REQUEST, ops_source=source)
+
+
+def _fault_info(c) -> dict:
+    """What each fault does to this dataset, in words (taxi's hand-written text; others from the contract)."""
+    if c.builtin:
+        return FAULT_INFO
+    old, new = c.drift_rename
+    return {"schema_drift": ("Schema drift", f"{old} is renamed to {new} and a new column appears in one file"),
+            "type_change": ("Type change", f"{c.type_change} arrives as text in one file"),
+            "duplicate_file": ("Duplicate file", f"the same {c.entity} land a second time under a new file name"),
+            "null_spike": ("Null spike", f"{c.spike_share:.0%} of {c.spike[0]} values are missing in one file"),
+            "bad_join_key": ("Bad join key", f"{c.spike[0]} values that match no {c.lookup_label} row")}
 
 
 @app.get("/history", response_class=HTMLResponse)
 async def history_page(request: Request):
     return _page(request, "history.html", active="history")
+
+
+@app.get("/datasets", response_class=HTMLResponse)
+async def datasets_page(request: Request):
+    return _page(request, "datasets.html", active="datasets",
+                 configs=[datasets.public(d) for d in datasets.all()])
+
+
+@app.get("/api/datasets")
+async def api_datasets(request: Request):
+    return {"current": _dataset(request).id, "datasets": [datasets.public(d) for d in datasets.all()]}
+
+
+class DatasetChoice(BaseModel):
+    id: str
+
+
+@app.post("/api/dataset")
+async def api_dataset(body: DatasetChoice, request: Request):
+    """Work on another dataset in this browser. Only committed configs can be chosen."""
+    try:
+        ds = datasets.get(body.id)
+    except KeyError:
+        raise HTTPException(404, "unknown dataset")
+    resp = JSONResponse({"current": ds.id, "title": ds.title})
+    resp.set_cookie(DATASET_COOKIE, ds.id, max_age=SESSION_MAX_AGE_S, httponly=True, samesite="lax",
+                    secure=request.url.scheme == "https", path="/")
+    _remember(request, "dataset_selected", {"dataset": ds.id, "title": ds.title})
+    return resp
 
 
 @app.get("/session", response_class=HTMLResponse)
@@ -406,6 +458,10 @@ class ConfirmRequest(BaseModel):
     spec: dict
 
 
+class NameTaken(ValueError):
+    """The confirmed table name already exists in prod."""
+
+
 class Decision(BaseModel):
     approver: str = "analyst"
     note: str = ""
@@ -416,7 +472,7 @@ async def api_spec(body: SpecRequest, request: Request):
     text = _check_request(body.request)
     _check_live()
     from agent.orchestrator import propose_spec
-    ctx, problems = await propose_spec(text, session_id=_sid(request))
+    ctx, problems = await propose_spec(text, session_id=_sid(request), dataset_id=_dataset(request).id)
     spec = ctx.spec.model_dump(mode="json")
     name, note = await asyncio.to_thread(_free_name, spec["output_name"])
     spec["output_name"] = name
@@ -468,24 +524,30 @@ async def api_confirm(run_id: str, body: ConfirmRequest, request: Request):
     problems = [f"{p.where}: {p.problem}" for p in validate_spec(spec)]
     if problems:
         raise HTTPException(400, "; ".join(problems))
-    if (why := await asyncio.to_thread(name_collision, spec.output_name, client())):
-        raise HTTPException(400, f"output_name: {why}; choose another name")
 
     changes: list[str] = []
+    final: dict = {}
 
     def set_spec(ctx):
+        # the run's dataset decides the gold prefix (a renamed table keeps it); the name is then checked against prod
+        name = datasets.gold_name(ctx.dataset_id, spec.output_name)
+        if (why := name_collision(name, client())):
+            raise NameTaken(f"output_name: {why}; choose another name")
         before = ctx.spec.model_dump(mode="json") if ctx.spec else None
-        ctx.spec = spec.model_copy(update={"verbatim_request": ctx.request})  # the request is never edited
+        ctx.spec = spec.model_copy(update={"verbatim_request": ctx.request, "output_name": name})  # request: never edited
         changes.extend(session_memory.spec_changes(before, ctx.spec.model_dump(mode="json")))  # what the person changed
+        final["output_name"] = name
     try:
         await asyncio.to_thread(transition, run_id, {"created", "awaiting_spec_confirmation", "spec_confirmed"},
                                 "spec_confirmed", set_spec)
+    except NameTaken as e:
+        raise HTTPException(400, str(e))
     except StateError as e:
         raise HTTPException(409, str(e))
     except KeyError:
         raise HTTPException(404, "run not found")
-    _remember(request, "spec_confirmed", {"output_name": spec.output_name, "changes": changes[:20]}, run_id)
-    return {"ok": True, "changes": changes}
+    _remember(request, "spec_confirmed", {"output_name": final["output_name"], "changes": changes[:20]}, run_id)
+    return {"ok": True, "changes": changes, "output_name": final["output_name"]}
 
 
 # Live streams use EventSource, which can only GET. Starting one costs credits, so the page first POSTs for a
@@ -543,10 +605,10 @@ async def api_explore(q: str, request: Request, ticket: str | None = None):
     q = _check_request(q)
     _use_ticket(ticket, "explore")
     from agent.orchestrator import run_explore
-    sid = _sid(request)
+    sid, ds = _sid(request), _dataset(request).id
 
     async def work(emit):
-        await run_explore(q, emit=emit, session_id=sid)
+        await run_explore(q, emit=emit, session_id=sid, dataset_id=ds)
     return _sse(work, "explore", None, sid)
 
 
@@ -618,9 +680,9 @@ MODES = ("build", "explore", "ops")
 
 @app.get("/api/runs")
 async def api_runs(request: Request, limit: int = 50, before: str | None = None, mode: str | None = None,
-                   status: str | None = None, q: str | None = None, mine: bool = False):
-    """History, newest first. Filters: mode, status, q (words), mine (this session's runs only); `before` = the
-    oldest ts already shown (paging)."""
+                   status: str | None = None, q: str | None = None, mine: bool = False, dataset: str | None = None):
+    """History, newest first. Filters: mode, status, q (words), mine (this session's runs only), dataset; `before` =
+    the oldest ts already shown (paging)."""
     from agent.context import TRANSITIONS
     from agent.orchestrator import history
     limit = max(1, min(limit, 200))
@@ -631,9 +693,11 @@ async def api_runs(request: Request, limit: int = 50, before: str | None = None,
         raise HTTPException(400, "before must be a run timestamp")
     q = (q or "").strip()[:100] or None
     session = _sid(request) if mine else None
-    key = f"runs:{limit}:{before}:{mode}:{status}:{q}:{session}"
+    dataset = dataset if dataset in {d.id for d in datasets.all()} else None
+    key = f"runs:{limit}:{before}:{mode}:{status}:{q}:{session}:{dataset}"
     with _databricks_guard("history"):
-        return await asyncio.to_thread(_cached, key, lambda: history(limit, before, mode, status, q, session))
+        return await asyncio.to_thread(_cached, key,
+                                       lambda: history(limit, before, mode, status, q, session, dataset))
 
 
 @app.get("/api/runs/{run_id}")
@@ -881,11 +945,12 @@ class OpsReset(BaseModel):
 async def api_ops_inject(body: FaultRequest, request: Request):
     """Planting a fault starts a billable dev pipeline update: the kill switch and the daily budget gate it."""
     from agent import faults
+    ds = _check_ops(request)
     if body.fault_type not in faults.FAULT_TYPES:
         raise HTTPException(400, f"fault_type must be one of {', '.join(faults.FAULT_TYPES)}")
     _check_live()
     try:
-        out = await asyncio.to_thread(faults.inject, body.fault_type, seed=int(body.seed))
+        out = await asyncio.to_thread(faults.inject, body.fault_type, seed=int(body.seed), dataset_id=ds.id)
     except faults.FaultError as e:
         raise HTTPException(409, str(e))
     _remember(request, "fault_injected", {"fault_type": body.fault_type,
@@ -895,10 +960,11 @@ async def api_ops_inject(body: FaultRequest, request: Request):
 
 @app.post("/api/ops/reset")
 async def api_ops_reset(body: OpsReset, request: Request):
+    ds = _check_ops(request)
     _check_live()
     from agent import faults
     try:
-        out = await asyncio.to_thread(faults.reset)
+        out = await asyncio.to_thread(faults.reset, dataset_id=ds.id)
     except faults.FaultError as e:
         raise HTTPException(409, str(e))
     _remember(request, "fault_reset", {"removed": len((out or {}).get("removed_files") or [])})
@@ -927,10 +993,11 @@ def _dev_pipeline_status(which: str = "dev") -> dict:
 
 
 @app.get("/api/ops/status")
-async def api_ops_status():
+async def api_ops_status(request: Request):
     from agent import faults
     try:  # the warehouse query is cached like History (until this process writes, or 30 min); errors are not cached
-        view: dict = {"faults": await asyncio.to_thread(_cached, "ops:faults", faults.active_faults)}
+        ds = _dataset(request).id
+        view: dict = {"faults": await asyncio.to_thread(_cached, f"ops:faults:{ds}", lambda: faults.active_faults(ds))}
     except Exception as e:
         view = {"faults": [], "faults_error": f"could not read faults: {type(e).__name__}"}
     dev, prod = await asyncio.gather(asyncio.to_thread(_dev_pipeline_status, "dev"),
@@ -941,12 +1008,13 @@ async def api_ops_status():
 @app.get("/api/ops/run")
 async def api_ops_run(req: Request, ticket: str | None = None, request: str = "", critic: bool = True):
     request = _check_request(request) if request.strip() else ""
+    ds = _check_ops(req).id
     _use_ticket(ticket, "ops")
     from agent.orchestrator import run_ops
     sid = _sid(req)
 
     async def work(emit):
-        await run_ops(request[:2000], emit=emit, use_critic=critic, session_id=sid)
+        await run_ops(request[:2000], emit=emit, use_critic=critic, session_id=sid, dataset_id=ds)
     return _sse(work, "ops", None, sid)
 
 

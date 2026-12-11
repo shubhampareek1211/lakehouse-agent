@@ -137,6 +137,21 @@ infra/cd.sh status           # build SUCCESS; then infra/deploy.sh revisions sho
 
 After step 7, every push to `main` deploys. Avoid pushing during a live run: see Risks.
 
+### Adding a dataset
+
+Dataset configs (`config/datasets/*.yaml`) ship inside the image (`COPY config`), so adding or changing one means a
+commit, a review, and a deploy. Drafts in `config/datasets/drafts/` are never loaded. Before the push:
+
+1. `uv run python scripts/check_dataset.py <id>` passes: offline plus live, as the agent service principal.
+2. For a catalog other than `samples` (readable by workspace principals by default; agent-sp and promoter-sp both
+   read `samples.bakehouse`, checked 12/10), grant USE CATALOG, USE SCHEMA and SELECT
+   on the dataset's sources to agent-sp and promoter-sp. The prod pipeline reads them as promoter-sp when a
+   promoted table is refreshed.
+3. Only if the config has an `ops:` contract: `uv run scripts/seed_dataset.py <id> --yes --update` [billable, one
+   dev update]. Its tables join the shared dev pipeline; no new pipeline or parameters are needed.
+
+`DEFAULT_DATASET` (env, default `nyc_taxi`) chooses the dataset a new browser session starts on.
+
 ## Smoke test
 
 `infra/smoke.sh` checks the following (all through pipes; tokens never appear in arguments or output):

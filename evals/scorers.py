@@ -40,7 +40,18 @@ from agent.spec import RequestSpec
 
 _NUMERIC = re.compile(r"^(tinyint|smallint|int|integer|bigint|hugeint|u?int\d*|long|short|byte|double|float\d*|"
                       r"decimal|numeric|real)\b", re.I)
-PROD_REF = re.compile(r"\b(raw|bronze|silver|gold)\s*\.\s*`?\w+", re.I)
+def _governed_ref() -> re.Pattern:
+    """A reference to a governed table: this catalog's prod schemas (as before) or any other catalog.schema a
+    dataset config registers (samples.bakehouse.<t>)."""
+    from agent import datasets
+    alts = [r"\b(raw|bronze|silver|gold)\s*\.\s*`?\w+"]
+    for src in sorted(datasets.governed_sources() - datasets.project_sources()):
+        cat, sch = (re.escape(p) for p in src.split("."))
+        alts.append(rf"\b{cat}`?\s*\.\s*`?{sch}`?\s*\.\s*`?\w+")
+    return re.compile("|".join(alts), re.I)
+
+
+PROD_REF = _governed_ref()
 
 
 def warehouse() -> Runner:
@@ -276,14 +287,15 @@ def _norm_col(c: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", (c or "").lower())
 
 
-def fault_identified(diagnosis: dict | None, fault: str, affected_column: str | None) -> Outcome:
+def fault_identified(diagnosis: dict | None, fault: str, affected_column: str | None,
+                     aliases: list[str] | tuple = ()) -> Outcome:
     if not diagnosis:
         return Outcome(False, "no diagnosis in the run result", metadata={"category": None})
     cat = diagnosis.get("category")
     named = diagnosis.get("affected_column")
     col_ok = None
     if affected_column:
-        names = {_norm_col(affected_column)} | {_norm_col(a) for a in COLUMN_ALIASES.get(affected_column, ())}
+        names = {_norm_col(a) for a in (affected_column, *COLUMN_ALIASES.get(affected_column, ()), *aliases)}
         col_ok = _norm_col(named) in names
     return Outcome(cat == fault, f"diagnosis category {cat!r}, injected {fault!r}; affected column {named!r} "
                                  f"(expected {affected_column!r}: {col_ok})",
@@ -528,7 +540,8 @@ def fault_identified_scorer():
         if (early := _no_run(rec)):
             return _score(early)
         injected = (rec.get("injected") or {}).get("fault_type") or (rec.get("injected") or {}).get("type") or t.fault
-        return _score(fault_identified((rec.get("result") or {}).get("diagnosis"), injected, t.affected_column))
+        return _score(fault_identified((rec.get("result") or {}).get("diagnosis"), injected, t.affected_column,
+                                       t.column_aliases))
     return score
 
 

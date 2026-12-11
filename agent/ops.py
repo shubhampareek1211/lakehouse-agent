@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import config
 from agent.faults import FAULT_TYPES
+from agent.ops_contract import TAXI, OpsContract, for_dataset
 from agent.prompt_rules import PARALLEL_CALLS
 
 C = config.CATALOG
@@ -70,6 +71,61 @@ Return ONLY a JSON object with these fields:
 Code then checks your category against its own measurements of bronze, guards your file, runs it in the dev pipeline
 and measures the symptom in silver. Be exact.
 {{untrusted}}"""
+
+def generic_instruction(c: OpsContract) -> str:
+    """The investigator's instruction for a dataset with a declarative ops contract (TAXI keeps INSTRUCTION, written
+    by hand for the original pipeline). Same method and output contract; the tables and columns are the dataset's."""
+    lookup_col = c.spike[0]
+    return f"""You are the on-call data engineer for the DEV pipeline of a Databricks lakehouse ({c.title}).
+Something may be wrong with data that landed since the last load. Find out what, prove it with numbers, and propose
+a fix.
+The dev pipeline (which='dev' in the pipeline tools):
+- bronze {C}.sandbox.{c.bronze}: Auto Loader over the Parquet files in {c.landing}/ with schemaEvolutionMode
+  addNewColumns (new columns are added) and _rescued_data (a JSON string holding values that did not fit the schema).
+  source_file is the landed file name. Landed columns: {", ".join(c.raw_columns)}.
+- silver {C}.sandbox.{c.silver}: the file silver/{c.silver_file} (its current text is in the prompt): typed, one row
+  per {c.entity_one}. {lookup_col} references {c.lookup_table}.{c.lookup_key}.
+Categories (pick exactly one; "none" if the data is healthy, "other" if it is none of these):
+  schema_drift    a landed file renamed or added columns (new columns in bronze, a column NULL for one file)
+  type_change     a column arrived with another type (its values end up in _rescued_data, NULL in the column)
+  duplicate_file  the same {c.entity} landed twice under different file names
+  null_spike      a key column is NULL far more often than before, concentrated in one file
+  bad_join_key    key values with no match in the lookup table (e.g. {lookup_col} values not in {c.lookup_label})
+Method (about 10-15 tool calls): in your FIRST turn call get_pipeline_status, read_event_log (no update_id: the
+latest update) and profile_table on {C}.sandbox.{c.bronze} together, since none needs another's result (errors,
+expectation failures, and vs_previous showing what changed since the last profile); then confirm with
+run_sql_readonly, grouping by source_file (rows, null rates, {lookup_col} values without a match, {c.entity} present in
+more than one file, non-null _rescued_data), sending independent queries in the same turn. Call search_past_findings
+ONCE, with one broad keyword (e.g. the column name).
+{{PARALLEL_CALLS}}
+Stop investigating as soon as the evidence names one category: every extra call resends the whole conversation.
+Never query {C}.agent_ops or {C}.governance: they are the agent's own bookkeeping, not evidence (code checks this).
+Return ONLY a JSON object with these fields:
+- category; affected_column (the landed or silver column, null for duplicate_file); evidence (the numbers you
+  measured, with file names); root_cause (what changed in the source and how it reaches silver); fix_summary (one or
+  two sentences: what the fix changes and which rows it affects).
+- fix: the COMPLETE new text of the dev file silver/{c.silver_file} (not a diff), or null when category is "none".
+  Keep CREATE OR REFRESH MATERIALIZED VIEW ${{silver}}.{c.silver}, keep reading ${{bronze}}.{c.bronze}, keep
+  every output column with the same name and type, and change only what the fault needs.
+  Prefer recovering values (coalesce with a renamed column; get_json_object(_rescued_data, '$.<column>') cast to the
+  right type) over dropping rows. When values cannot be recovered, drop the bad rows with a
+  CONSTRAINT <name> EXPECT (...) ON VIOLATION DROP ROW (the event log counts them; say "dropped", not "quarantined",
+  and give the row count in fix_summary). Remove duplicate {c.entity} with QUALIFY row_number() OVER
+  (PARTITION BY <the {c.entity_one}'s columns> ORDER BY source_file) = 1. The file is exactly one CREATE ... AS SELECT
+  statement (column list of CONSTRAINTs, COMMENT and TBLPROPERTIES allowed); nothing else.
+Code then checks your category against its own measurements of bronze, guards your file, runs it in the dev pipeline
+and measures the symptom in silver. Be exact.
+{{{{untrusted}}}}""".replace("{PARALLEL_CALLS}", PARALLEL_CALLS).replace("{{untrusted}}", "{untrusted}")
+
+
+def contract_of(ctx) -> OpsContract:
+    """The run's ops contract (the default dataset's when the run has none)."""
+    return for_dataset(getattr(ctx, "dataset_id", "") or None) or TAXI
+
+
+def instruction(c: OpsContract) -> str:
+    return INSTRUCTION if c.builtin else generic_instruction(c)
+
 
 CRITIC_PROMPT = """You review an incident diagnosis for the DEV pipeline of a Databricks lakehouse (NYC taxi trips).
 Code has ALREADY checked what is listed under CHECK RESULTS (the category matches its own measurements of the bronze
@@ -142,11 +198,11 @@ def ops_hash(run_id: str, diagnosis: dict, patch: str | None) -> str:
     return hashlib.sha256(canon.encode()).hexdigest()
 
 
-def patch_diff(before: str, after: str | None, limit: int = 6000) -> str:
+def patch_diff(before: str, after: str | None, limit: int = 6000, silver_file: str = "trips.sql") -> str:
     if not after:
         return "(no patch)"
     d = "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
-                                     "silver/trips.sql (dev, before)", "silver/trips.sql (patched)"))
+                                     f"silver/{silver_file} (dev, before)", f"silver/{silver_file} (patched)"))
     return (d or "(patch is identical to the current file)")[:limit]
 
 
@@ -165,22 +221,25 @@ def _now() -> str:
 
 async def investigate(ctx, feedback: list | None, previous: Diagnosis | None, silver_text: str) -> Diagnosis:
     from agent.builder import UNTRUSTED, _feedback_text, _run
-    prompt = (f"REQUEST (verbatim):\n{ctx.request}\n\nCURRENT DEV FILE silver/trips.sql:\n{silver_text}\n")
+    c = contract_of(ctx)
+    prompt = (f"REQUEST (verbatim):\n{ctx.request}\n\nCURRENT DEV FILE silver/{c.silver_file}:\n{silver_text}\n")
     if previous is not None:
         prompt += (f"\nYOUR PREVIOUS DIAGNOSIS (round {ctx.round - 1}):\n{previous.model_dump_json(indent=1)}\n"
                    f"\nWHAT MUST BE FIXED:\n{_feedback_text(feedback)}\n"
                    f"Do not start over: re-check only what failed (at most 3 tool calls), then answer.\n")
     await ctx.event("stage", {"stage": "investigator", "text": f"Investigator round {ctx.round}"})
-    return await _run("OpsInvestigator", INSTRUCTION.replace("{untrusted}", UNTRUSTED), prompt, ctx, OPS_TOOLS,
+    return await _run("OpsInvestigator", instruction(c).replace("{untrusted}", UNTRUSTED), prompt, ctx, OPS_TOOLS,
                       Diagnosis, config.BUILDER_MODEL, max_llm_calls=25)
 
 
 async def review(ctx, diag: Diagnosis, checks: list, silver_text: str):
     from agent.critic import CriticVerdict
     from agent.llm import critic_json
-    prompt = CRITIC_PROMPT.format(
+    c = contract_of(ctx)
+    template = CRITIC_PROMPT if c.builtin else CRITIC_PROMPT.replace("(NYC taxi trips)", f"({c.title})")
+    prompt = template.format(
         request=ctx.request, diagnosis=json.dumps(diag.public() | {"notes": diag.notes}, indent=1),
-        diff=patch_diff(silver_text, diag.fix),
+        diff=patch_diff(silver_text, diag.fix, silver_file=c.silver_file),
         checks="\n".join(f"- {c.name}: {'PASS' if c.passed else 'FAIL'} ({c.details[:400]})" for c in checks),
         earlier=json.dumps([{"round": r, "verdict": v.get("verdict"), "issues": v.get("issues")}
                             for r, v in sorted(ctx.verdicts.items())], indent=1) or "none")

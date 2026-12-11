@@ -3,8 +3,8 @@
   1. The evidence SQL must pass the read-only guard and read at least one prod table
      (<catalog>.raw|bronze|silver|gold); `SELECT 4321987 AS trips` proves nothing.
   2. The numbers to verify are extracted from the answer TEXT by code (plus the model's `numbers` list), so an answer
-     can't claim numbers it leaves out of `numbers`. Years, numbers copied from the question, and small counts
-     (<= 12: "3 airports", "6 months") are not treated as claims.
+     can't claim numbers it leaves out of `numbers`. Years, numbers copied from the question, small counts
+     (<= 12: "3 airports", "6 months") and dates ("May 17", "1-17 May", "2024-05-17") are not treated as claims.
   3. Each claimed number must equal some cell of the evidence result at the precision it was written with
      ("58,464" exactly, "1.63%" to 0.005, "1.5 million" to 50,000); a share may be stored as a fraction (0.0163).
   4. The evidence result must not be truncated (all of it was compared).
@@ -19,6 +19,15 @@ from agent.guards import check_sql, is_prod_table
 _NUM = re.compile(r"(?<![\w.])(-?\d{1,3}(?:,\d{3})+|-?\d+)(\.\d+)?\s*(%|percent\b|million\b|billion\b|thousand\b|k\b)?",
                   re.I)
 _SCALE = {"thousand": 1e3, "k": 1e3, "million": 1e6, "billion": 1e9}
+# Dates are not claims: "May 1 and May 17" made a day (17) a number to verify (bakehouse, 12/10). Month names
+# only when capitalized, so "may" the verb never starts a date.
+_MONTH = (r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|"
+          r"Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?")
+_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+_SPAN = r"\s*(?:-|\u2013|\u2014|to|through)\s*"
+_DATE = re.compile(rf"\b\d{{4}}-\d{{2}}-\d{{2}}\b"                       # 2024-05-17
+                   rf"|\b{_MONTH}\s+{_DAY}(?:{_SPAN}{_DAY}\b)?(?!\d)"      # May 17, May 1-17
+                   rf"|\b{_DAY}(?:{_SPAN}{_DAY})?\s+(?:of\s+)?{_MONTH}\b")  # 17 May, 1-17 May, 17th of May
 
 
 class Claim:
@@ -31,7 +40,11 @@ class Claim:
 
 def extract_claims(text: str) -> list[Claim]:
     out = []
+    dates = [d.span() for d in _DATE.finditer(text or "")]
     for m in _NUM.finditer(text or ""):
+        end = m.end(2) if m.group(2) else m.end(1)  # the digits only: the match may carry trailing whitespace
+        if any(a <= m.start(1) and end <= b for a, b in dates):
+            continue
         whole, frac, unit = m.group(1), m.group(2) or "", (m.group(3) or "").lower()
         decimals = len(frac) - 1 if frac else 0
         scale = _SCALE.get(unit, 1.0)
@@ -71,7 +84,8 @@ def evidence_problem(evidence_sql: str) -> str | None:
     except sqlglot.errors.SqlglotError as e:
         return f"evidence SQL does not parse: {str(e)[:120]}"
     if not any(is_prod_table(t) for t in tree.find_all(exp.Table)):
-        return "evidence SQL reads no prod table (raw/bronze/silver/gold), so it cannot support the answer"
+        return "evidence SQL reads no governed table (raw/bronze/silver/gold or a dataset's sources), so it cannot " \
+               "support the answer"
     return None
 
 

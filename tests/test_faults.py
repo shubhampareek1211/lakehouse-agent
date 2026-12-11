@@ -225,7 +225,7 @@ def test_a_reset_that_starts_no_refresh_writes_no_marker(agent):
 # ---- reset re-caches the healthy baseline profiles (so the next drill's vs_previous compares against clean data)
 def test_a_reset_from_the_app_schedules_one_background_rebaseline_that_profiles_after_the_refresh(agent, monkeypatch):
     profiled = []
-    monkeypatch.setattr(faults, "profile_baseline", lambda: profiled.append(1) or ["dev.trips: 3 rows"])
+    monkeypatch.setattr(faults, "profile_baseline", lambda contract=None: profiled.append(1) or ["dev.trips: 3 rows"])
     faults.inject("null_spike", rows=100, start_update=False)
     out = faults.reset()                                  # the app's call: defaults, wait=False
     assert out["rebaseline"] == "scheduled" and len(agent.spawned) == 1 and not profiled   # not in the request
@@ -236,21 +236,21 @@ def test_a_reset_from_the_app_schedules_one_background_rebaseline_that_profiles_
 
 
 def test_no_rebaseline_when_the_refresh_does_not_complete(agent, monkeypatch):
-    monkeypatch.setattr(faults, "profile_baseline", lambda: pytest.fail("must not profile a failed refresh"))
+    monkeypatch.setattr(faults, "profile_baseline", lambda contract=None: pytest.fail("must not profile a failed refresh"))
     monkeypatch.setattr(agent, "wait_update", lambda pid, update_id, timeout_s=0: "FAILED")
     faults.reset()
     assert agent.spawned[0][1]() == "skipped: refresh FAILED"
 
 
 def test_no_rebaseline_when_a_fault_was_planted_while_the_refresh_ran(agent, monkeypatch):
-    monkeypatch.setattr(faults, "profile_baseline", lambda: pytest.fail("a planted fault must not become the baseline"))
+    monkeypatch.setattr(faults, "profile_baseline", lambda contract=None: pytest.fail("a planted fault must not become the baseline"))
     faults.reset()
     faults.inject("bad_join_key", rows=100, start_update=False)   # planted before the background pass runs
     assert agent.spawned[0][1]() == "skipped: a fault was planted meanwhile"
 
 
 def test_a_failing_background_rebaseline_never_raises_and_frees_the_guard(agent, monkeypatch):
-    def boom():
+    def boom(contract=None):
         raise RuntimeError("warehouse asleep")
     monkeypatch.setattr(faults, "profile_baseline", boom)
     out = faults.reset()
@@ -265,7 +265,7 @@ def test_one_rebaseline_per_refresh(agent):
 
 
 def test_wait_true_rebaselines_inline_as_before(agent, monkeypatch):
-    monkeypatch.setattr(faults, "profile_baseline", lambda: ["dev.trips: 3 rows"])
+    monkeypatch.setattr(faults, "profile_baseline", lambda contract=None: ["dev.trips: 3 rows"])
     out = faults.reset(wait=True)
     assert out["state"] == "COMPLETED" and out["profiles"] == ["dev.trips: 3 rows"] and out["rebaseline"] == "done"
     assert agent.spawned == []                            # no background thread when the caller waited

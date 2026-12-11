@@ -9,3 +9,6 @@ logs/
 
 # agent worktrees and local Claude state
 .claude/
+
+# drafts written by scripts/onboard_dataset.py: reviewed, then moved to config/datasets/
+config/datasets/drafts/

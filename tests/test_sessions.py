@@ -141,7 +141,7 @@ def test_confirm_remembers_exactly_what_the_person_changed(monkeypatch, _session
     confirmed = RequestSpec.model_validate({**SPEC.model_dump(mode="json"), "output_name": "airport_daily_pickups_v2",
                                             "grain": ["pickup_date"],
                                             "constraints": [{"kind": "rows_excluded", "predicate": "fare_amount <= 0"}]})
-    ctx = SimpleNamespace(spec=extracted, request="Daily airport pickups")
+    ctx = SimpleNamespace(spec=extracted, request="Daily airport pickups", dataset_id="nyc_taxi")
 
     def fake_transition(run_id, allowed, to, update=None, **extra):
         update(ctx)
@@ -223,7 +223,8 @@ def test_context_for_reads_only_this_session_minus_the_current_run_and_never_rai
     note = sm.context_for(MINE, exclude_run="explore_now")
     assert "How many in March?" in note
     st, params = calls[0]
-    assert params == {"s": MINE, "x": "explore_now"} and "'created', 'discarded'" in st
+    assert params == {"s": MINE, "x": "explore_now", "d": "nyc_taxi", "dd": "nyc_taxi"} and "'created', 'discarded'" in st
+    assert "get_json_object(payload, '$.dataset')" in st                  # only earlier runs on the same dataset
     assert sm.context_for("eval") == "" and sm.context_for(None) == "" and len(calls) == 1   # no query for them
     monkeypatch.setattr(sm, "client", lambda *a: (_ for _ in ()).throw(RuntimeError("down")))
     assert sm.context_for(MINE) == ""
@@ -269,7 +270,8 @@ def test_the_builder_rounds_never_get_the_note(captured):
 
 def test_orchestrator_gives_the_note_to_explore_and_spec_runs_only(monkeypatch):
     seen = []
-    monkeypatch.setattr(sm, "context_for", lambda sid, exclude_run=None: seen.append((sid, exclude_run)) or NOTE)
+    monkeypatch.setattr(sm, "context_for", lambda sid, exclude_run=None, dataset_id=None:
+                        seen.append((sid, exclude_run)) or NOTE)
 
     async def go():
         events = []

@@ -112,12 +112,17 @@ def timeline(session_id: str) -> list[dict]:
     return out
 
 
-def _session_runs(session_id: str, exclude: str | None) -> list[dict]:
+def _session_runs(session_id: str, exclude: str | None, dataset_id: str | None = None) -> list[dict]:
+    """The session's newest finished runs on this dataset (a follow-up refers to earlier work on the same data;
+    runs from before datasets existed count as the default dataset's)."""
+    from agent import datasets
     rows = client().sql(
         f"SELECT run_id, mode, status, CAST(ts AS STRING), payload FROM {config.AGENT_OPS}.runs_current "
         f"WHERE get_json_object(payload, '$.session_id') = :s AND run_id <> :x "
+        f"AND coalesce(nullif(get_json_object(payload, '$.dataset'), ''), :dd) = :d "
         f"AND status NOT IN ('created', 'discarded') ORDER BY ts DESC LIMIT {MEMORY_ITEMS}",
-        {"s": session_id, "x": exclude or ""}, max_rows=MEMORY_ITEMS).rows
+        {"s": session_id, "x": exclude or "", "d": datasets.get(dataset_id).id, "dd": datasets.default_id()},
+        max_rows=MEMORY_ITEMS).rows
     out = []
     for run_id, mode, status, ts, payload in rows:
         try:
@@ -180,12 +185,13 @@ def memory_text(runs: list[dict], changes: dict[str, list[str]] | None = None) -
     return "\n".join([MEMORY_HEADER, *lines]) if lines else ""
 
 
-def context_for(session_id: str | None, exclude_run: str | None = None) -> str:
-    """The agents' note for a new run in this session ("" when there is nothing to remember). Never raises."""
+def context_for(session_id: str | None, exclude_run: str | None = None, dataset_id: str | None = None) -> str:
+    """The agents' note for a new run in this session, from its earlier runs on the same dataset ("" when there is
+    nothing to remember). Never raises."""
     if not remembers(session_id):
         return ""
     try:
-        runs = _session_runs(session_id, exclude_run)
+        runs = _session_runs(session_id, exclude_run, dataset_id)
         return memory_text(runs, _changes_by_run(session_id) if any(r["mode"] == "build" for r in runs) else {})
     except Exception as e:
         log.warning("session memory: could not read %s: %s", short(session_id), str(e)[:200])

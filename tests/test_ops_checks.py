@@ -211,7 +211,7 @@ def dev(monkeypatch):
         return pt.RunResult(ok=ok, update_id="u", state="COMPLETED" if ok else "FAILED",
                             validate_only=validate_only, summary=summary)
     monkeypatch.setattr(pt, "_run", run)
-    monkeypatch.setattr(oc, "silver_checks", lambda runner: [oc.CheckResult(
+    monkeypatch.setattr(oc, "silver_checks", lambda runner, contract=None: [oc.CheckResult(
         name="ops_pickup_location_nulls", tier="ops", passed=state.silver_ok)])
     import mcp_server.databricks_client as dbc
     monkeypatch.setattr(dbc, "client", lambda identity="agent": None)

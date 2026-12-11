@@ -23,7 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 UV = os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
 DOCKERFILE = ROOT / "infra" / "Dockerfile"
 ENTRY = ["app.py", "config.py"]  # the image runs app.py; everything reachable from it must be inside the image
-DATA_FILES = ["config/prices.yaml", "web/static/app.js", "web/static/style.css", "web/templates/base.html"]
+DATA_FILES = ["config/prices.yaml", "config/datasets/nyc_taxi.yaml", "config/datasets/bakehouse.yaml",
+              "web/static/app.js", "web/static/style.css",
+              "web/templates/base.html"]
 
 
 def norm(name: str) -> str:

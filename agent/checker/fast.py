@@ -18,7 +18,7 @@ import config
 from agent.artifacts import BuildArtifacts, CheckResult
 from agent.checker import plausibility
 from agent.checker.constraints import Runner, _cols, _one, grain_unique, safe_expr, spec_checks, UnsafeFragment
-from agent.guards import check_sql, is_prod_table
+from agent.guards import check_sql, governed_text, is_prod_table
 from agent.spec import RequestSpec
 
 _GENERATORS = (exp.Explode, exp.Posexplode, exp.Inline, exp.Unnest)
@@ -86,8 +86,8 @@ def sources_are_prod(art: BuildArtifacts) -> CheckResult:
         else:
             bad.append(t.sql(dialect="databricks")[:80])
     if bad:
-        return _fail(name, f"source_cte may read only {config.CATALOG}.(raw|bronze|silver|gold).<table>, fully "
-                           f"qualified; not allowed: {bad}")
+        return _fail(name, f"source_cte may read only governed tables, fully qualified ({governed_text()}.<table>); "
+                           f"not allowed: {bad}")
     if not prod:
         return _fail(name, "source_cte reads no prod table")
     return CheckResult(name=name, passed=True, details=f"reads {sorted(prod)}")

@@ -286,6 +286,20 @@ def test_time_range_on_a_grain_column_must_cover_the_range(duck):
     assert not tr.passed and "days present: 1 of 2" in tr.details, tr.details
 
 
+def test_time_range_coverage_counts_only_the_periods_the_source_has(duck):
+    """samples.bakehouse (12/10): the request said May 2024 but the source has 1-17 May only, so a 31-day coverage
+    rule escalated every build. The fixture's source has 2 days; a 31-day range must ask for those 2, and still
+    fail a build that drops one of them."""
+    spec = RequestSpec.model_validate({**SPEC.model_dump(), "constraints": [
+        {"kind": "time_range", "column": "pickup_date", "start": "2024-01-01", "end": "2024-01-31"}]})
+    tr = next(r for r in run_fast(duck, GOOD, spec, "t2") if r.name == "constraint_time_range")
+    assert tr.passed and "days present: 2 of 2 the source has" in tr.details and "no data for 29" in tr.details, \
+        tr.details
+    art = GOOD.model_copy(update={"source_cte": GOOD.source_cte + " AND pickup_date <> DATE'2024-01-02'"})
+    tr = next(r for r in run_fast(duck, art, spec, "t3") if r.name == "constraint_time_range")
+    assert not tr.passed and "days present: 1 of 2 the source has" in tr.details, tr.details
+
+
 def test_rows_kept_compares_with_the_base_table(duck):
     spec = SPEC.model_copy(update={"constraints": SPEC.constraints + [
         RequestSpec.model_validate({**SPEC.model_dump(), "constraints": [
