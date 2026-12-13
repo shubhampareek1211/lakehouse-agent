@@ -1,6 +1,8 @@
 # Lakehouse Agent
 
-**Live app:** https://lakehouse-agent-3d4n5heeaq-uw.a.run.app
+**Live app:** https://lakehouse-agent-3d4n5heeaq-uw.a.run.app\
+**Databricks workspace:** https://dbc-c33db834-63fb.cloud.databricks.com (catalog `databrickslearning`, the dev and prod Lakeflow pipelines, and the MLflow traces in `/Shared/lakehouse-agent-traces`)\
+**Course TAs:** you have Databricks account access and can sign in at the workspace link above.\
 **Author:** sp4553 · IEOR 4570 final project
 
 Lakehouse Agent is an AI data engineer for a Databricks lakehouse. It does three jobs:
